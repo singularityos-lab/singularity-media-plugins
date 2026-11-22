@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none"><defs><radialGradient id="ly_note" cx="88" cy="84" r="32" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#a8f0ff" /><stop offset="0.6" stop-color="#4fb6f0" /><stop offset="1" stop-color="#2a74d0" /></radialGradient>
+<filter id="ly_lift" x="-30%" y="-30%" width="160%" height="160%" color-interpolation-filters="sRGB"><feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="#0b2a55" flood-opacity="0.5" /></filter>
+</defs><g filter="url(#ly_lift)">
+<circle cx="90" cy="88" r="27" fill="white" />
+<circle cx="90" cy="88" r="24" fill="url(#ly_note)" />
+<path d="M96 72 V96.5 A6.5 6.5 0 1 1 91 90.2 V78 L84 79.6 V99 A6.5 6.5 0 1 1 79 92.7 V74.5 Z" fill="white" />
+</g>
+</svg>

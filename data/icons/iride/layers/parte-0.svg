@@ -1,0 +1,3 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none"><defs><linearGradient id="ly_page" x1="56" y1="12" x2="56" y2="112" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ffffff" /><stop offset="1" stop-color="#e3e8f2" /></linearGradient>
+<filter id="ly_sh" x="-20%" y="-20%" width="140%" height="150%" color-interpolation-filters="sRGB"><feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="#1d2a44" flood-opacity="0.4" /></filter>
+</defs><g filter="url(#ly_sh)"><path d="M22 20 A8 8 0 0 1 30 12 H76 L96 32 V104 A8 8 0 0 1 88 112 H30 A8 8 0 0 1 22 104 Z" fill="url(#ly_page)" /><path d="M76 12 V26 A6 6 0 0 0 82 32 H96 Z" fill="#c9d3e6" /></g></svg>

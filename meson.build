@@ -59,6 +59,26 @@ test('videos-plugins', videos_plugins_test, env: ['GIO_USE_PROXY_RESOLVER=dummy'
 install_data('data/icons/singularity-lyrics.svg',
   install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'apps')
 
+iride = find_program('iride', required: get_option('iride'))
+if iride.found()
+  custom_target('iride-icon',
+    input: 'data/icons/iride/iride.json',
+    output: 'singularity-lyrics.iride',
+    depend_files: files(
+      'data/icons/iride/layers/000.svg',
+      'data/icons/iride/layers/001.svg',
+      'data/icons/iride/layers/parte-0.svg',
+      'data/icons/iride/layers/parte-1.svg',
+      'data/icons/iride/layers/parte-2.svg',
+      'data/icons/iride/layers/parte-3.svg',
+      'data/icons/iride/layers/parte-4.svg',
+    ),
+    command: [iride, 'build', meson.current_source_dir() / 'data' / 'icons' / 'iride', '@OUTPUT@'],
+    install: true,
+    install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'apps'
+  )
+endif
+
 executable('videos-live-probe',
   videos_probe_sources + files('tests/mock.vala'),
   dependencies: video_deps, vala_args: video_args)
