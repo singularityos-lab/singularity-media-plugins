@@ -19,7 +19,7 @@ namespace Singularity.MediaPlugins {
         public const string BRIDGE = "videos";
 
         private WebKit.WebView? _view = null;
-        private Gtk.Widget? _frame = null;
+        private Sit.Widget? _frame = null;
         private MediaHost? _host;
         private ulong _visibility_handler = 0;
         private PlaybackState _state = PlaybackState.STOPPED;
@@ -60,7 +60,7 @@ namespace Singularity.MediaPlugins {
             if (_host != null && _visibility_handler != 0) _host.disconnect (_visibility_handler);
         }
 
-        public Gtk.Widget widget {
+        public Sit.Widget widget {
             get {
                 if (_frame == null) _build ();
                 return _frame;
@@ -97,7 +97,7 @@ namespace Singularity.MediaPlugins {
             _view.create.connect ((action) => {
                 string? uri = action.get_request ().get_uri ();
                 if (uri != null && uri != "") _open_external (uri);
-                return (Gtk.Widget) null;
+                return (Sit.Widget) null;
             });
             _view.web_process_terminated.connect ((reason) => {
                 _ready = false;

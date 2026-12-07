@@ -14,7 +14,7 @@ json_dep = dependency('json-glib-1.0')
 soup_dep = dependency('libsoup-3.0')
 peas_dep = dependency('libpeas-2')
 xml_dep  = dependency('libxml-2.0')
-gtk_dep  = dependency('gtk4')
+gtk_dep  = dependency('sit-1')
 
 libsingularity_dep = dependency('singularity-1.0',
   fallback: ['libsingularity', 'libsingularity_dep']
