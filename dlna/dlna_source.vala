@@ -372,7 +372,7 @@ namespace Singularity.MediaPlugins {
             string sid, kind, oid;
             if (!AccountLinks.parse (node, out sid, out kind, out oid)) throw new MediaError.NOT_FOUND (_("Nothing to show here"));
             var s = server (sid);
-            if (s == null) throw new MediaError.NOT_FOUND (_("The media server is no longer on the network"));
+            if (s == null) throw new MediaError.NOT_FOUND (_("Media server not on the network"));
             int offset = Paging.offset_of (token);
             string didl;
             int returned, total;

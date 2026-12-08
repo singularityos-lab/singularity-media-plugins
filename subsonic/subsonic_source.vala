@@ -90,7 +90,7 @@ namespace Singularity.MediaPlugins {
             var reply = yield Web.request (session (), "GET", yield url (l, method, params), null, null, null, cancel);
             Web.check (reply, "Subsonic");
             var root = Web.obj (reply.json ().get_object (), "subsonic-response");
-            if (root == null) throw new MediaError.PROTOCOL (_("The server did not answer like a Subsonic server"));
+            if (root == null) throw new MediaError.PROTOCOL (_("Not a Subsonic server"));
             if (Web.str (root, "status") != "ok") {
                 var err = Web.obj (root, "error");
                 int64 code = Web.num (err, "code");

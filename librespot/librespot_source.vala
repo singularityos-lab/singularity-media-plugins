@@ -72,7 +72,7 @@ namespace Singularity.MediaPlugins {
                 return;
             }
             if (!ensure_fifo ()) {
-                last_error = _("Could not create the audio pipe %s").printf (pcm_path);
+                last_error = _("Can't create the audio pipe %s").printf (pcm_path);
                 changed ();
                 return;
             }

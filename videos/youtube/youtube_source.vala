@@ -247,9 +247,9 @@ namespace Singularity.MediaPlugins {
         public static MediaError error_for (ApiError e, bool with_account) {
             string detail = e.message != "" ? e.message : _("HTTP %u").printf (e.status);
             if (e.has ("quotaExceeded") || e.has ("dailyLimitExceeded") || e.has ("RATE_LIMIT_EXCEEDED") || e.has ("rateLimitExceeded") || e.status == 429)
-                return new MediaError.RATE_LIMITED (_("The daily YouTube quota is used up. It resets at midnight Pacific Time."));
+                return new MediaError.RATE_LIMITED (_("Daily YouTube quota used up. Resets at midnight Pacific Time."));
             if (e.has ("API_KEY_INVALID") || e.has ("keyInvalid"))
-                return new MediaError.NOT_CONFIGURED (_("The YouTube API key is not valid. Check it in the Videos settings."));
+                return new MediaError.NOT_CONFIGURED (_("Invalid YouTube API key. Check it in the Videos settings."));
             if (e.has ("API_KEY_SERVICE_BLOCKED") || e.has ("API_KEY_HTTP_REFERRER_BLOCKED") || e.has ("API_KEY_IP_ADDRESS_BLOCKED") || e.has ("API_KEY_ANDROID_APP_BLOCKED") || e.has ("API_KEY_IOS_APP_BLOCKED"))
                 return new MediaError.NOT_CONFIGURED (_("The YouTube API key is restricted and cannot be used by this computer. Allow the YouTube Data API v3 for it, without website restrictions."));
             if (e.has ("SERVICE_DISABLED") || e.has ("accessNotConfigured"))
@@ -551,7 +551,7 @@ namespace Singularity.MediaPlugins {
                 if (all.size == 0) {
                     if (api_key () == "") return not_ready ();
                     var page = new MediaPage (title);
-                    page.notice = _("Search YouTube with the search field, or add your Google account to see your subscriptions and playlists.");
+                    page.notice = _("Search YouTube, or add a Google account for subscriptions and playlists.");
                     page.action_label = _("Online Accounts");
                     page.action_uri = "settings:accounts";
                     return page;
