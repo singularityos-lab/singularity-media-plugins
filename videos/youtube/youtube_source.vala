@@ -735,6 +735,7 @@ namespace Singularity.MediaPlugins {
 #endif
         }
 
+#if HAVE_WEBVIEW
         public string player_page (string video_id, int64 start_ms) {
             string start = (start_ms / 1000).to_string ();
             return PLAYER_HTML
@@ -783,5 +784,6 @@ window.videosBridge = {
   volume: function (v) { if (player) { player.setVolume(Math.round(v * 100)); if (v > 0) player.unMute(); } }
 };
 </script><script src="https://www.youtube.com/iframe_api"></script></body></html>""";
+#endif
     }
 }
