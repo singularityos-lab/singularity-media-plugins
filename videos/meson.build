@@ -1,9 +1,9 @@
-webkit_dep = dependency('webkitgtk-6.0', required: get_option('embed'))
+webview_dep = dependency('sit-web-view', required: get_option('embed'))
 video_deps = plugin_deps + [xml_dep]
 video_args = []
-if webkit_dep.found()
-  video_deps += [webkit_dep]
-  video_args += ['-D', 'HAVE_WEBKIT']
+if webview_dep.found()
+  video_deps += [webview_dep]
+  video_args += ['-D', 'HAVE_WEBVIEW']
   video_web = static_library('videos-web-player', files('common/web_player.vala'),
     dependencies: video_deps, vala_args: video_args,
     vala_header: 'videos-web-player.h', vala_vapi: 'videos-web-player.vapi', pic: true)

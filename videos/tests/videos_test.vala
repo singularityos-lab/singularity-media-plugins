@@ -116,7 +116,7 @@ async void youtube_case () {
         var ext = yield src.resolve (res.items[1], null);
         assert (ext.kind == PlaybackKind.EXTERNAL && ext.uri == "https://www.youtube.com/watch?v=v2");
         var pb = yield src.resolve (res.items[0], null);
-#if HAVE_WEBKIT
+#if HAVE_WEBVIEW
         assert (pb.kind == PlaybackKind.EMBED && pb.embed != null && pb.get_header ("Referer") == "https://videos.sinty.dev/");
         string page = src.player_page ("v1", 75000);
         assert (page.contains ("videoId: \"v1\"") && page.contains ("start: 75") && page.contains ("origin: \"https://videos.sinty.dev\""));

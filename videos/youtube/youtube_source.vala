@@ -723,7 +723,7 @@ namespace Singularity.MediaPlugins {
             string link_id, kind, vid;
             if (!AccountLinks.parse (item.id, out link_id, out kind, out vid) || kind != "video") throw new MediaError.NOT_FOUND (_("Unknown item"));
             if (item.get_extra ("embeddable") == "false" || embed_override_disabled) return Playback.external (watch_url (vid));
-#if HAVE_WEBKIT
+#if HAVE_WEBVIEW
             var player = new WebPlayer (_host, origin () + "/", (it, start) => player_page (it.get_extra ("video-id") ?? vid, start > 0 ? start : int64.parse (it.get_extra ("start-ms") ?? "0")));
             player.set_minimum (200, 200);
             var pb = Playback.embedded (player);

@@ -1,24 +1,12 @@
 using Singularity.MediaSources;
 
-[CCode (cheader_filename = "webkit/webkit.h", cname = "webkit_settings_get_all_features")]
-extern void* videos_webkit_all_features ();
-[CCode (cheader_filename = "webkit/webkit.h", cname = "webkit_feature_list_get_length")]
-extern size_t videos_webkit_feature_count (void* list);
-[CCode (cheader_filename = "webkit/webkit.h", cname = "webkit_feature_list_get")]
-extern void* videos_webkit_feature_get (void* list, size_t index);
-[CCode (cheader_filename = "webkit/webkit.h", cname = "webkit_feature_get_identifier")]
-extern unowned string videos_webkit_feature_id (void* feature);
-[CCode (cheader_filename = "webkit/webkit.h", cname = "webkit_settings_set_feature_enabled")]
-extern void videos_webkit_set_feature (WebKit.Settings settings, void* feature, bool enabled);
-[CCode (cheader_filename = "webkit/webkit.h", cname = "webkit_feature_list_unref")]
-extern void videos_webkit_features_unref (void* list);
-
 namespace Singularity.MediaPlugins {
 
     public class WebPlayer : Object, EmbeddedPlayer {
         public const string BRIDGE = "videos";
 
         private WebKit.WebView? _view = null;
+        private Sit.WebView? _web = null;
         private Sit.Widget? _frame = null;
         private MediaHost? _host;
         private ulong _visibility_handler = 0;
@@ -38,7 +26,7 @@ namespace Singularity.MediaPlugins {
         public void set_minimum (int width, int height) {
             _min_width = width;
             _min_height = height;
-            if (_view != null) _view.set_size_request (width, height);
+            if (_web != null) _web.set_size_request (width, height);
         }
         public string last_error { get; private set; default = ""; }
 
@@ -78,33 +66,30 @@ namespace Singularity.MediaPlugins {
             var ucm = new WebKit.UserContentManager ();
             ucm.script_message_received[BRIDGE].connect (_on_message);
             ucm.register_script_message_handler (BRIDGE, (string) null);
-            _view = (WebKit.WebView) Object.new (typeof (WebKit.WebView), "user-content-manager", ucm);
+            _view = (WebKit.WebView) Object.new (typeof (WebKit.WebView), "display", Sit.WebView.get_display (), "user-content-manager", ucm);
+            _web = (Sit.WebView) new Sit.WebView.with_web_view (_view);
             var s = _view.get_settings ();
             s.set_enable_media (true);
             s.set_media_playback_requires_user_gesture (false);
             s.set_enable_developer_extras (false);
-            var features = videos_webkit_all_features ();
-            for (size_t i = 0; i < videos_webkit_feature_count (features); i++) {
-                var f = videos_webkit_feature_get (features, i);
-                if (videos_webkit_feature_id (f) == "MediaSession") videos_webkit_set_feature (s, f, false);
-            }
-            videos_webkit_features_unref (features);
+            unowned WebKit.Feature? media_session = WebKit.Settings.get_all_features ().find ("MediaSession");
+            if (media_session != null) s.set_feature_enabled (media_session, false);
             if (_host != null) s.set_user_agent_with_application_details ("Singularity", "1.0");
-            _view.hexpand = true;
-            _view.vexpand = true;
-            _view.set_size_request (min_width, min_height);
-            _view.add_css_class ("sx-embedded-player");
+            _web.hexpand = true;
+            _web.vexpand = true;
+            _web.set_size_request (min_width, min_height);
+            _web.add_css_class ("sx-embedded-player");
             _view.create.connect ((action) => {
                 string? uri = action.get_request ().get_uri ();
                 if (uri != null && uri != "") _open_external (uri);
-                return (Sit.Widget) null;
+                return (WebKit.WebView) null;
             });
             _view.web_process_terminated.connect ((reason) => {
                 _ready = false;
                 _set_state (PlaybackState.STOPPED);
                 failed (_("The player stopped unexpectedly"));
             });
-            _frame = _view;
+            _frame = _web;
         }
 
         private void _open_external (string uri) {
