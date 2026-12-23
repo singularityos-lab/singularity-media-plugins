@@ -1,0 +1,252 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.json as json
+import sinty.mediasources as media
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.text
+import texts
+
+fn MusicBrainzId() String { "musicbrainz" }
+
+struct brainzState {
+    host Option<media.MediaHost>
+    address String
+    covers String
+    /// The least time between two requests, in microseconds.
+    interval i64
+    nextRequest i64
+    blockedUntil i64
+}
+
+/// Completes the details of songs with MusicBrainz.
+struct MusicBrainzSource implements col.Cloner<MusicBrainzSource> {
+    Source media.MediaSource
+    state cells.Cell<brainzState>
+
+    fn Clone(self) MusicBrainzSource { MusicBrainzSource { Source = self.Source.Clone() state = self.state.Clone() } }
+
+    /// Asks other servers, with another pause between requests in microseconds.
+    fn SetAddresses(self, address String, covers String, interval i64) void {
+        self.state.Edit(fn(&state brainzState) void capture(address, covers, interval) {
+            state.address = text.Copy(address)
+            state.covers = text.Copy(covers)
+            state.interval = interval
+        })
+    }
+
+    fn host(self) Option<media.MediaHost> {
+        cells.Read<brainzState, Option<media.MediaHost>>(self.state, fn(state brainzState) Option<media.MediaHost> {
+            cells.Kept<media.MediaHost>(state.host)
+        })
+    }
+
+    /// The file that keeps the answer for a song, or an empty text without an app.
+    fn cacheFile(self, item media.MediaItem) String {
+        const host = self.host() else { return "" }
+        const key = gio.Utf8Casefold(item.Artist) + "\n" + gio.Utf8Casefold(item.Title) + "\n" + gio.Utf8Casefold(item.Album)
+        gio.BuildFilename(host.CacheFolder(MusicBrainzId()), gio.ComputeChecksumForString(.Md5, key) + ".json")
+    }
+
+    /// Runs now, or as soon as the service takes another request.
+    fn pace(self, stop concurrent.Cancellation, failed sinty.Callback<media.MediaProblem>, $done fn() void) void {
+        const now = gio.GetMonotonicTime()
+        const next = cells.Read<brainzState, i64>(self.state, fn(state brainzState) i64 { state.nextRequest })
+        if now >= next {
+            self.book()
+            done()
+            return
+        }
+        const source = self.Clone()
+        const cancel = stop.Clone()
+        const failure = failed.Clone()
+        const wait = u32.From((next - now) / 1000 + 1) else { 1 }
+        discard sit.AddTimeout(sit.PriorityDefault(), wait, fn() bool capture($source, $cancel, $failure, $done) {
+            if cancel.IsRequested() {
+                failure.Call(media.NewProblem(.Cancelled, "Cancelled"))
+                return false
+            }
+            source.book()
+            done()
+            false
+        })
+    }
+
+    fn book(self) void {
+        const now = gio.GetMonotonicTime()
+        self.state.Edit(fn(&state brainzState) void capture(now) { state.nextRequest = now + state.interval })
+    }
+
+    fn enrich(self, request media.EnrichRequest) void {
+        if request.Item.Title == "" || request.Item.Artist == "" {
+            request.Done.Call(.Ok(.None))
+            return
+        }
+        const cached = self.cacheFile(request.Item)
+        if cached != "" && gio.FileTest(cached, gio.FileTestExists()) {
+            const content = cells.OrEmpty(readText(cached))
+            if texts.Trim(content) == "{}" {
+                request.Done.Call(.Ok(.None))
+                return
+            }
+            const known = parseMembers(content)
+            match known {
+                Some(fields): {
+                    var recording = fields
+                    request.Done.Call(.Ok(.Some(self.apply(request.Item, &recording))))
+                    return
+                }
+                None: {}
+            }
+        }
+        if gio.GetRealTime() < cells.Read<brainzState, i64>(self.state, fn(state brainzState) i64 { state.blockedUntil }) {
+            request.Done.Call(.Ok(.None))
+            return
+        }
+        const source = self.Clone()
+        const item = request.Item.Clone()
+        const cancel = request.Stop.Clone()
+        const answer = request.Done.Clone()
+        self.pace(request.Stop, failing<Option<media.MediaItem>>(request.Done), fn() void capture($source, $item, $cancel, $answer, $cached) {
+            source.ask(item, cached, cancel, answer)
+        })
+    }
+
+    fn ask(
+        self,
+        item media.MediaItem,
+        cached String,
+        stop concurrent.Cancellation,
+        answer sinty.Callback<Result<Option<media.MediaItem>, media.MediaProblem>>
+    ) void {
+        const words = "recording:" + quotedTerm(item.Title) + " AND artist:" + quotedTerm(item.Artist)
+        var query = pairs("query", if item.Album != "" { words + " AND release:" + quotedTerm(item.Album) } else { words }, "fmt", "json")
+        query.Set("limit", "3")
+        const address = cells.Read<brainzState, String>(self.state, fn(state brainzState) String { text.Copy(state.address) })
+        const given = hostAgent(self.host())
+        const agent = if given != "" { given } else { "Singularity-Music/0.1 ( https://github.com/singularityos-lab )" }
+        const source = self.Clone()
+        const song = item.Clone()
+        const path = text.Copy(cached)
+        const waiting = answer.Clone()
+        media.RequestWeb(
+            media.NewWebCall("GET", address + "/ws/2/recording/?" + media.WebQuery(query), agent),
+            stop,
+            fn(reply Result<media.WebReply, media.MediaProblem>) void capture($source, $song, $path, $waiting) {
+                match reply {
+                    Ok(found): { source.receive(song, found, path, waiting) }
+                    Err(problem): { waiting.Call(.Err(problem.Clone())) }
+                }
+            }
+        )
+    }
+
+    fn receive(self, item media.MediaItem, reply media.WebReply, cached String, answer sinty.Callback<Result<Option<media.MediaItem>, media.MediaProblem>>) void {
+        if reply.Status == 503 || reply.Status == 429 {
+            const wait = if reply.RetryAfter > 5 { reply.RetryAfter } else { 5 }
+            const until = gio.GetRealTime() + i64.From(wait) * 1000000
+            self.state.Edit(fn(&state brainzState) void capture(until) { state.blockedUntil = until })
+            answer.Call(.Err(media.NewProblem(.RateLimited, "MusicBrainz asks to wait")))
+            return
+        }
+        const source = self.Clone()
+        const song = item.Clone()
+        const path = text.Copy(cached)
+        const waiting = answer.Clone()
+        const next = newReader(fn(&fields json.Members) void capture($source, $song, $path, $waiting) {
+            const best = bestRecording(&fields)
+            if path != "" { writeText(path, if best != "" { text.Copy(best) } else { "{}" }) }
+            const parsed = parseMembers(best) else {
+                waiting.Call(.Ok(.None))
+                return
+            }
+            var recording = parsed
+            waiting.Call(.Ok(.Some(source.apply(song, &recording))))
+        })
+        readReply(.Ok(reply.Clone()), "MusicBrainz", failing<Option<media.MediaItem>>(answer), next)
+    }
+
+    /// Completes a song with a recording.
+    fn apply(self, item media.MediaItem, &recording json.Members) media.MediaItem {
+        var better = item.Clone()
+        better.SetExtra("musicbrainz-recording", media.WebText(&recording, "id", ""))
+        var credits = media.WebObjects(&recording, "artist-credit")
+        if better.Artist == "" && credits.Len() > 0 {
+            credits.Edit(0, fn(&credit json.Members) void capture(&better) { better.Artist = media.WebText(&credit, "name", "") })
+        }
+        var releases = media.WebObjects(&recording, "releases")
+        if releases.Len() == 0 return better
+        var chosen = 0
+        var found = false
+        var at = 0
+        while at < releases.Len() && !found {
+            releases.Edit(at, fn(&release json.Members) void capture(&found, item) {
+                const title = media.WebText(&release, "title", "")
+                found = item.Album != "" && gio.Utf8Casefold(title) == gio.Utf8Casefold(item.Album)
+                release.SetText("title", title)
+            })
+            if found { chosen = at }
+            at += 1
+        }
+        const covers = cells.Read<brainzState, String>(self.state, fn(state brainzState) String { text.Copy(state.covers) })
+        releases.Edit(chosen, fn(&release json.Members) void capture(&better, covers) {
+            const id = media.WebText(&release, "id", "")
+            const title = media.WebText(&release, "title", "")
+            const date = media.WebText(&release, "date", "")
+            better.SetExtra("musicbrainz-release", id)
+            if better.Album == "" { better.Album = text.Copy(title) }
+            if better.Year == 0 && text.ByteLen(date) >= 4 { better.Year = yearOf(date) }
+            if better.ImageUrl == "" && id != "" { better.ImageUrl = covers + "/release/" + id + "/front-500" }
+        })
+        better
+    }
+}
+
+fn yearOf(date String) i32 {
+    const year = sinty.TryParseInt64(texts.Slice(date, 0, 4)) else { 0 }
+    const small = i32.From(year) else { 0 }
+    small
+}
+
+fn quotedTerm(value String) String { "\"" + texts.Replace(texts.Replace(value, "\\", "\\\\"), "\"", "\\\"") + "\"" }
+
+/// Writes the first recording that matches well enough, or an empty text.
+fn bestRecording(&fields json.Members) String {
+    var recordings = media.WebObjects(&fields, "recordings")
+    while recordings.Len() > 0 {
+        const entry = recordings.RemoveAt(0)
+        var recording = entry
+        if media.WebNumber(&recording, "score", 0) >= 80 return json.MembersText($recording, false)
+    }
+    ""
+}
+
+fn NewMusicBrainzSource() MusicBrainzSource {
+    const source = MusicBrainzSource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = MusicBrainzId() Title = "MusicBrainz" IconName = "media-optical-symbolic" Kinds = media.KindAudio()
+            Features = media.FeatureMetadata() AccountCapability = ""
+        })
+        state = cells.NewCell<brainzState>(brainzState {
+            host = .None address = serviceAddress("SINGULARITY_MUSICBRAINZ_URL", "https://musicbrainz.org")
+            covers = serviceAddress("SINGULARITY_COVERART_URL", "https://coverartarchive.org") interval = 1100000 nextRequest = 0
+            blockedUntil = 0
+        })
+    }
+    const starting = source.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) {
+        starting.state.Edit(fn(&state brainzState) void capture(host) { state.host = .Some(host.Clone()) })
+    })
+    const stopping = source.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.state.Edit(fn(&state brainzState) void { state.host = .None }) })
+    const asked = source.Clone()
+    source.Source.SetMetadata(
+        fn(request media.LyricsRequest) void { request.Done.Call(.Ok(.None)) },
+        fn(request media.EnrichRequest) void capture($asked) { asked.enrich(request) }
+    )
+    source
+}

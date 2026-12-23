@@ -1,0 +1,400 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.mediasources as media
+import sit.gio as gio
+import std.concurrent
+import std.text
+import texts
+
+fn NextcloudMusicId() String { "nextcloud-music" }
+
+/// How many folders a search opens, and how many items it stops at.
+fn searchedFolders() i32 { 40 }
+
+fn searchedItems() i32 { 100 }
+
+/// The music kept in a folder of a Nextcloud.
+struct NextcloudMusicSource implements col.Cloner<NextcloudMusicSource> {
+    Source media.MediaSource
+    base accountBase
+
+    fn Clone(self) NextcloudMusicSource { NextcloudMusicSource { Source = self.Source.Clone() base = self.base.Clone() } }
+
+    /// Uses these accounts in place of the ones of the desktop.
+    fn SetLinks(self, links col.Vec<media.AccountLink>) void { self.base.setLinks(links) }
+
+    fn start(self, host media.MediaHost) void {
+        const source = self.Source.Clone()
+        self.base.start(host, fn() void capture($source) { source.Changed() })
+    }
+
+    fn links(self) col.Vec<media.AccountLink> { self.base.links(.Music) }
+
+    /// The folder with the music, as the person named it.
+    fn FolderName(self, link media.AccountLink) String { chosenFolder(self.base, NextcloudMusicId(), link, "Music") }
+
+    fn firstNode(self, link media.AccountLink) String { media.NodeOf(link.Id, "dir", escapedName(self.FolderName(link)) + "/") }
+
+    /// Lists a folder: first the folders in it, then the songs.
+    fn list(
+        self,
+        link media.AccountLink,
+        folder String,
+        stop concurrent.Cancellation,
+        failed sinty.Callback<media.MediaProblem>,
+        $done fn(col.Vec<media.MediaItem>) void
+    ) void {
+        const account = link.Clone()
+        const place = text.Copy(folder)
+        listDav(self.base, link, .Music, folder, stop, failed, fn(entries col.Vec<davEntry>) void capture($account, $place, $done) {
+            done(songsOf(account, place, entries))
+        })
+    }
+
+    fn browse(self, request media.PageRequest) void {
+        const all = self.links()
+        if all.Len() == 0 {
+            request.Done.Call(.Ok(accountsPage("Nextcloud", nextcloudReason())))
+            return
+        }
+        if request.Node == "" && all.Len() > 1 {
+            var page = media.NewMediaPage("Nextcloud")
+            all.Each(fn(at i32, link media.AccountLink) void capture(self, &page) {
+                discard at
+                page.Add(media.NewMediaItem(NextcloudMusicId(), self.firstNode(link), .Folder, link.Title))
+            })
+            request.Done.Call(.Ok($page))
+            return
+        }
+        const wanted = if request.Node != "" { text.Copy(request.Node) } else { self.firstNode(col.At(all, 0)) }
+        const node = media.ParseNode(wanted) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+            return
+        }
+        if node.Kind != "dir" {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+            return
+        }
+        const link = linkOf(all, node.LinkId) else {
+            request.Done.Call(.Err(media.NewProblem(.NeedsAccount, nextcloudReason())))
+            return
+        }
+        const title = gio.PathBasename(media.TrimSlash(decoded(node.Id)))
+        const answer = request.Done.Clone()
+        self.list(link, node.Id, request.Stop, failing<media.MediaPage>(request.Done), fn(items col.Vec<media.MediaItem>) void capture($title, $answer) {
+            var page = media.NewMediaPage(title)
+            page.Items = col.CloneVec(items)
+            page.Total = items.Len()
+            answer.Call(.Ok($page))
+        })
+    }
+
+    fn search(self, request media.PageRequest) void {
+        const hunt = cells.NewCell<folderHunt>(folderHunt {
+            words = gio.Utf8Casefold(request.Query) links = self.links() link = -1 folders = col.NewVec<String>() visited = 0
+            page = media.NewMediaPage(tr("Results"))
+        })
+        self.searchNext(hunt, request.Stop, request.Done)
+    }
+
+    /// Opens the next folder of the search, or answers when there are no more.
+    fn searchNext(
+        self,
+        hunt cells.Cell<folderHunt>,
+        stop concurrent.Cancellation,
+        answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>
+    ) void {
+        const turn = cells.Change<folderHunt, i32>(hunt, fn(&hunt folderHunt) i32 capture(self) { hunt.advance(self) })
+        if turn < 0 {
+            answer.Call(.Ok(cells.Read<folderHunt, media.MediaPage>(hunt, fn(hunt folderHunt) media.MediaPage { hunt.page.Clone() })))
+            return
+        }
+        const folder = cells.Change<folderHunt, String>(hunt, fn(&hunt folderHunt) String { hunt.folders.RemoveAt(0) })
+        const link = cells.Read<folderHunt, media.AccountLink>(hunt, fn(hunt folderHunt) media.AccountLink { col.At(hunt.links, hunt.link) })
+        const source = self.Clone()
+        const same = hunt.Clone()
+        const cancel = stop.Clone()
+        const waiting = answer.Clone()
+        const skipping = self.Clone()
+        const other = hunt.Clone()
+        const request = stop.Clone()
+        const last = answer.Clone()
+        const failed = sinty.NewCallback<media.MediaProblem>(fn(problem media.MediaProblem) void capture($skipping, $other, $request, $last) {
+            match problem.Kind {
+                NotFound: { skipping.searchNext(other, request, last) }
+                _: { last.Call(.Err(problem.Clone())) }
+            }
+        })
+        self.list(link, folder, stop, failed, fn(items col.Vec<media.MediaItem>) void capture($source, $same, $cancel, $waiting) {
+            same.Edit(fn(&hunt folderHunt) void capture(items) { hunt.take(items) })
+            source.searchNext(same, cancel, waiting)
+        })
+    }
+
+    fn resolve(self, request media.PlayRequest) void {
+        const node = media.ParseNode(request.Item.Id) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Unknown item"))))
+            return
+        }
+        if node.Kind != "file" {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Unknown item"))))
+            return
+        }
+        const link = linkOf(self.links(), node.LinkId) else {
+            request.Done.Call(.Err(media.NewProblem(.NeedsAccount, nextcloudReason())))
+            return
+        }
+        playDav(link, .Music, node.Id, request.Done)
+    }
+}
+
+/// A search that goes through the folders of all the accounts.
+struct folderHunt {
+    words String
+    links col.Vec<media.AccountLink>
+    link i32
+    folders col.Vec<String>
+    visited i32
+    page media.MediaPage
+
+    /// Moves to an account with folders to open and gives its place, or -1 at the end.
+    fn advance(&self, source NextcloudMusicSource) i32 {
+        if self.link >= 0 && self.folders.Len() > 0 && self.visited < searchedFolders() && self.page.Items.Len() < searchedItems() {
+            self.visited += 1
+            return self.link
+        }
+        if self.link + 1 >= self.links.Len() return -1
+        self.link += 1
+        self.visited = 1
+        self.folders = col.NewVec<String>()
+        const next = col.At(self.links, self.link)
+        self.folders.Push(escapedName(source.FolderName(next)) + "/")
+        if self.page.Items.Len() >= searchedItems() return -1
+        self.link
+    }
+
+    fn take(&self, items col.Vec<media.MediaItem>) void {
+        var at = 0
+        while at < items.Len() {
+            const item = col.At(items, at)
+            at += 1
+            match media.ParseNode(item.Id) {
+                Some(node): { if node.Kind == "dir" { self.folders.Push(text.Copy(node.Id)) } }
+                None: {}
+            }
+            const title = gio.Utf8Casefold(item.Title)
+            const subtitle = gio.Utf8Casefold(item.Subtitle)
+            if text.Contains(title, self.words) || text.Contains(subtitle, self.words) { self.page.Add($item) }
+        }
+    }
+}
+
+/// The folder a person chose for a source, or the usual one.
+fn chosenFolder(base accountBase, source String, link media.AccountLink, usual String) String {
+    const host = base.host() else { return text.Copy(usual) }
+    const kept = host.GetValue(source, "folder-" + link.Id) else { return text.Copy(usual) }
+    const folder = texts.Trim(kept)
+    if folder != "" { folder } else { text.Copy(usual) }
+}
+
+fn davRoot(link media.AccountLink) String {
+    const given = link.Endpoint("webdav", "")
+    const user = gio.UriEscapeString(link.Endpoint("dav-user", link.Username), "@", false)
+    const address = if given != "" { given } else { media.TrimSlash(link.Server) + "/remote.php/dav/files/" + user + "/" }
+    if text.EndsWith(address, "/") { address } else { address + "/" }
+}
+
+/// Finds what signs the requests to a Nextcloud.
+fn davAuthorization(
+    link media.AccountLink,
+    capability sinty.AccountsCapability,
+    failed sinty.Callback<media.MediaProblem>,
+    $done fn(String) void
+) void {
+    const failure = failed.Clone()
+    link.Credentials(capability, false, fn(answer Result<sinty.AccountsCredentials, media.MediaProblem>) void capture($failure, $done) {
+        match answer {
+            Ok(credentials): {
+                match credentials.AuthorizationHeader() {
+                    Some(header): { done(header) }
+                    None: { failure.Call(media.NewProblem(.Unsupported, tr("This sign-in method is not supported for music"))) }
+                }
+            }
+            Err(problem): { failure.Call(problem) }
+        }
+    })
+}
+
+/// Lists a folder of a Nextcloud.
+fn listDav(
+    base accountBase,
+    link media.AccountLink,
+    capability sinty.AccountsCapability,
+    folder String,
+    stop concurrent.Cancellation,
+    failed sinty.Callback<media.MediaProblem>,
+    $done fn(col.Vec<davEntry>) void
+) void {
+    const account = link.Clone()
+    const place = text.Copy(folder)
+    const cancel = stop.Clone()
+    const failure = failed.Clone()
+    const agent = base.agent()
+    const next = sinty.NewCallback<col.Vec<davEntry>>($done)
+    davAuthorization(link, capability, failed, fn(header String) void capture($account, capability, $place, $cancel, $failure, $agent, $next) {
+        const owner = account.Clone()
+        const name = text.Copy(place)
+        const refused = failure.Clone()
+        const ready = next.Clone()
+        const call = davCall(davRoot(account) + place, header, agent)
+        media.RequestWeb(call, cancel, fn(reply Result<media.WebReply, media.MediaProblem>) void capture($owner, capability, $name, $refused, $ready) {
+            match reply {
+                Ok(answer): { readListing(owner, capability, name, answer, refused, ready) }
+                Err(problem): { refused.Call(problem) }
+            }
+        })
+    })
+}
+
+fn readListing(
+    link media.AccountLink,
+    capability sinty.AccountsCapability,
+    folder String,
+    reply media.WebReply,
+    failed sinty.Callback<media.MediaProblem>,
+    next sinty.Callback<col.Vec<davEntry>>
+) void {
+    if reply.Status == 404 {
+        const name = if folder != "" { decoded(media.TrimSlash(folder)) } else { "/" }
+        failed.Call(media.NewProblem(.NotFound, i18n.Fill1(tr("There is no %s folder in your Nextcloud"), name)))
+        return
+    }
+    if reply.Status == 401 {
+        const failure = failed.Clone()
+        link.ReportProblem(capability, fn() void capture($failure) {
+            failure.Call(media.NewProblem(.AuthFailed, tr("Nextcloud refused the sign-in. Sign in again in Online Accounts.")))
+        })
+        return
+    }
+    match media.CheckReply(reply, "Nextcloud") {
+        Ok(_): { next.Call(davEntries(reply.Body)) }
+        Err(problem): { failed.Call(problem) }
+    }
+}
+
+/// Plays a file of a Nextcloud.
+fn playDav(
+    link media.AccountLink,
+    capability sinty.AccountsCapability,
+    file String,
+    answer sinty.Callback<Result<media.Playback, media.MediaProblem>>
+) void {
+    const address = davRoot(link) + file
+    const waiting = answer.Clone()
+    davAuthorization(link, capability, failing<media.Playback>(answer), fn(header String) void capture($address, $waiting) {
+        var playback = media.StreamPlayback(address)
+        playback.SetHeader("Authorization", header)
+        waiting.Call(.Ok($playback))
+    })
+}
+
+/// Goes through the entries of a folder, without the folder itself and the hidden ones.
+fn eachDavChild(link media.AccountLink, folder String, entries col.Vec<davEntry>, use fn(davEntry, String) void) void {
+    const root = media.TrimSlash(decodedPath(davRoot(link) + folder))
+    entries.Each(fn(at i32, entry davEntry) void capture(root, use) {
+        discard at
+        const path = media.TrimSlash(decodedPath(entry.href))
+        if text.Equal(path, root) return
+        const name = gio.PathBasename(path)
+        if !text.StartsWith(name, ".") { use(entry, name) }
+    })
+}
+
+fn songsOf(link media.AccountLink, folder String, entries col.Vec<davEntry>) col.Vec<media.MediaItem> {
+    var folders = col.NewVec<media.MediaItem>()
+    var songs = col.NewVec<media.MediaItem>()
+    const place = decoded(media.TrimSlash(folder))
+    eachDavChild(link, folder, entries, fn(entry davEntry, name String) void capture(&folders, &songs, link, folder, place) {
+        const path = folder + escapedName(name)
+        if entry.folder {
+            folders.Push(media.NewMediaItem(NextcloudMusicId(), media.NodeOf(link.Id, "dir", path + "/"), .Folder, name))
+            return
+        }
+        if !isSong(name, entry.contentType) return
+        var item = media.NewMediaItem(NextcloudMusicId(), media.NodeOf(link.Id, "file", path), .Track, songTitle(name))
+        item.Subtitle = text.Copy(place)
+        item.Album = gio.PathBasename(place)
+        item.Attribution = "Nextcloud"
+        songs.Push($item)
+    })
+    folders.Sort(fn(first media.MediaItem, second media.MediaItem) i32 {
+        cells.CompareTexts(gio.Utf8Casefold(first.Title), gio.Utf8Casefold(second.Title))
+    })
+    songs.Sort(fn(first media.MediaItem, second media.MediaItem) i32 { cells.CompareTexts(first.Id, second.Id) })
+    songs.Each(fn(at i32, song media.MediaItem) void capture(&folders) {
+        discard at
+        folders.Push(song.Clone())
+    })
+    folders
+}
+
+fn endsWithOne(name String, endings String) bool {
+    const low = texts.Lower(name)
+    const known = texts.Split(endings, 32)
+    var at = 0
+    while at < known.Len() {
+        if text.EndsWith(low, known.At(at)) return true
+        at += 1
+    }
+    false
+}
+
+fn isSong(name String, contentType String) bool {
+    text.StartsWith(contentType, "audio/") || endsWithOne(name, ".mp3 .ogg .oga .opus .flac .m4a .aac .wav .wma")
+}
+
+/// The name of a file without its ending.
+fn withoutEnding(name String) String {
+    const parts = texts.Split(name, 46)
+    if parts.Len() < 2 return text.Copy(name)
+    const ending = parts.At(parts.Len() - 1)
+    const size = text.ByteLen(name) - text.ByteLen(ending) - 1
+    const bare = if size > 0 { texts.Slice(name, 0, size) } else { text.Copy(name) }
+    bare
+}
+
+/// The title of a song from the name of its file, without the ending and the number in front.
+fn songTitle(name String) String {
+    const bare = withoutEnding(name)
+    const plain = gio.RegexReplace("^[0-9]{1,3}[ ._-]+", bare, "") else { bare }
+    plain
+}
+
+fn nextcloudReason() String { tr("Add your Nextcloud in Online Accounts and switch on Music.") }
+
+fn NewNextcloudMusicSource() NextcloudMusicSource {
+    const source = NextcloudMusicSource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = NextcloudMusicId() Title = "Nextcloud" IconName = "folder-remote-symbolic" Kinds = media.KindAudio()
+            Features = media.FeatureBrowse() | media.FeatureSearch() | media.FeaturePlay() AccountCapability = "music"
+        })
+        base = newAccountBase("nextcloud")
+    }
+    const starting = source.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) { starting.start(host) })
+    const stopping = source.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.base.stop() })
+    const asked = source.Clone()
+    source.Source.SetTrouble(fn() String capture($asked) { if asked.links().Len() > 0 { "" } else { nextcloudReason() } })
+    const browsing = source.Clone()
+    source.Source.SetBrowse(fn(request media.PageRequest) void capture($browsing) { browsing.browse(request) })
+    const searching = source.Clone()
+    source.Source.SetSearch(fn(request media.PageRequest) void capture($searching) { searching.search(request) })
+    const resolving = source.Clone()
+    source.Source.SetResolve(fn(request media.PlayRequest) void capture($resolving) { resolving.resolve(request) })
+    source
+}

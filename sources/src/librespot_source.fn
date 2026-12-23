@@ -1,0 +1,402 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.cells as cells
+import sinty.i18n as i18n
+import sinty.mediasources as media
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+extern c fn mediaFifo(path String) i32 as singularity_media_fifo
+
+fn LibrespotId() String { "librespot" }
+
+/// How many times the player starts again before it gives up.
+fn LibrespotMaxRestarts() i32 { 5 }
+
+/// The time, in microseconds, in which the restarts count.
+fn restartWindow() i64 { 120000000 }
+
+struct playerState {
+    binary String
+    deviceName String
+    cacheFolder String
+    pcmPath String
+    restartDelay u32
+    running bool
+    signedIn bool
+    lastError String
+    starts i32
+    process Option<sinty.CommandProcess>
+    /// Grows with each process, so late answers of an older one are ignored.
+    turn i32
+    wanted bool
+    restarts cells.List<i64>
+    restartTimer u32
+    pendingUrl String
+    pendingTimer u32
+    shownUrl String
+}
+
+/// The librespot program, started again when it stops by itself.
+struct LibrespotProcess implements cells.Handle<LibrespotProcess> {
+    state cells.Cell<playerState>
+    Changed cells.Signal0
+    AuthUrl cells.Signal<String>
+
+    fn Clone(self) LibrespotProcess {
+        LibrespotProcess { state = self.state.Clone() Changed = self.Changed.Clone() AuthUrl = self.AuthUrl.Clone() }
+    }
+
+    fn Same(self, other LibrespotProcess) bool { self.state.Same(other.state) }
+
+    fn Binary(self) String { cells.Read<playerState, String>(self.state, fn(state playerState) String { text.Copy(state.binary) }) }
+
+    fn DeviceName(self) String { cells.Read<playerState, String>(self.state, fn(state playerState) String { text.Copy(state.deviceName) }) }
+
+    fn CacheFolder(self) String { cells.Read<playerState, String>(self.state, fn(state playerState) String { text.Copy(state.cacheFolder) }) }
+
+    fn PcmPath(self) String { cells.Read<playerState, String>(self.state, fn(state playerState) String { text.Copy(state.pcmPath) }) }
+
+    fn LastError(self) String { cells.Read<playerState, String>(self.state, fn(state playerState) String { text.Copy(state.lastError) }) }
+
+    fn Running(self) bool { cells.Read<playerState, bool>(self.state, fn(state playerState) bool { state.running }) }
+
+    fn SignedIn(self) bool { cells.Read<playerState, bool>(self.state, fn(state playerState) bool { state.signedIn }) }
+
+    fn Starts(self) i32 { cells.Read<playerState, i32>(self.state, fn(state playerState) i32 { state.starts }) }
+
+    /// Sets the program, the name it shows, its folder and the pipe that takes the sound.
+    fn Configure(self, binary String, deviceName String, cacheFolder String, pcmPath String) void {
+        self.state.Edit(fn(&state playerState) void capture(binary, deviceName, cacheFolder, pcmPath) {
+            state.binary = text.Copy(binary)
+            state.deviceName = text.Copy(deviceName)
+            state.cacheFolder = text.Copy(cacheFolder)
+            state.pcmPath = text.Copy(pcmPath)
+        })
+    }
+
+    /// Sets how long to wait before the next start, in milliseconds.
+    fn SetRestartDelay(self, delay u32) void { self.state.Edit(fn(&state playerState) void capture(delay) { state.restartDelay = delay }) }
+
+    fn setError(self, message String) void {
+        self.state.Edit(fn(&state playerState) void capture(message) { state.lastError = text.Copy(message) })
+    }
+
+    fn Arguments(self) texts.List {
+        var words = texts.NewList()
+        words.Append(self.Binary())
+        words.Append("--name")
+        words.Append(self.DeviceName())
+        words.Append("--backend")
+        words.Append("pipe")
+        words.Append("--device")
+        words.Append(self.PcmPath())
+        const fixed = texts.Split("--format S16 --bitrate 320 --initial-volume 100 --volume-ctrl fixed --device-type computer", 32)
+        var at = 0
+        while at < fixed.Len() {
+            words.Append(text.Copy(fixed.At(at)))
+            at += 1
+        }
+        const folder = self.CacheFolder()
+        if folder != "" {
+            words.Append("--cache")
+            words.Append($folder)
+            words.Append("--disable-audio-cache")
+        }
+        if !self.HasCredentials() { words.Append("--enable-oauth") }
+        words
+    }
+
+    fn credentialsPath(self) String { gio.BuildFilename(self.CacheFolder(), "credentials.json") }
+
+    fn HasCredentials(self) bool { self.CacheFolder() != "" && gio.FileTest(self.credentialsPath(), gio.FileTestExists()) }
+
+    fn ensureFifo(self) bool {
+        const path = self.PcmPath()
+        discard gio.MkdirWithParents(gio.PathDirname(path), 448)
+        mediaFifo(path) != 0
+    }
+
+    fn Start(self) void {
+        const busy = self.state.Edit(fn(&state playerState) bool {
+            state.wanted = true
+            state.process.IsSome()
+        })
+        if busy return
+        if self.Binary() == "" {
+            self.setError(tr("The librespot program is not installed"))
+            self.Changed.Emit()
+            return
+        }
+        if !self.ensureFifo() {
+            self.setError(i18n.Fill1(tr("Can't create the audio pipe %s"), self.PcmPath()))
+            self.Changed.Emit()
+            return
+        }
+        const folder = self.CacheFolder()
+        if folder != "" { discard gio.MkdirWithParents(folder, 448) }
+        const process = sinty.LaunchBoundCommand(self.Arguments()) else problem {
+            self.setError(problem)
+            self.Changed.Emit()
+            self.scheduleRestart()
+            return
+        }
+        const turn = self.state.Edit(fn(&state playerState) i32 capture(process) {
+            state.process = .Some(process.Clone())
+            state.starts += 1
+            state.turn += 1
+            state.running = true
+            state.lastError = ""
+            state.turn
+        })
+        self.Changed.Emit()
+        self.readOutput(process, turn)
+        const player = self.Clone()
+        process.WaitStatus(fn(code i32, reason String) void capture($player, turn) { player.ended(turn, code, reason) })
+    }
+
+    fn isCurrent(self, turn i32) bool {
+        cells.Read<playerState, bool>(self.state, fn(state playerState) bool capture(turn) { state.turn == turn && state.process.IsSome() })
+    }
+
+    fn ended(self, turn i32, code i32, reason String) void {
+        if !self.isCurrent(turn) return
+        self.state.Edit(fn(&state playerState) void {
+            state.process = .None
+            state.running = false
+        })
+        const wanted = cells.Read<playerState, bool>(self.state, fn(state playerState) bool { state.wanted })
+        if wanted && reason == "" && code > 0 && code < 128 && self.LastError() == "" {
+            self.setError(i18n.Fill1(tr("librespot stopped (exit code %d)"), format.I32(code)))
+        }
+        self.Changed.Emit()
+        if wanted { self.scheduleRestart() }
+    }
+
+    fn scheduleRestart(self) void {
+        const now = gio.GetMonotonicTime()
+        const again = self.state.Edit(fn(&state playerState) bool capture(now) {
+            while state.restarts.Size() > 0 && now - state.restarts.At(0) >= restartWindow() { discard state.restarts.RemoveAt(0) }
+            if state.restarts.Size() >= LibrespotMaxRestarts() return false
+            state.restarts.Add(now)
+            true
+        })
+        if !again {
+            const reason = self.LastError()
+            self.setError(i18n.Fill1(tr("librespot keeps stopping: %s"), if reason != "" { reason } else { tr("no reason given") }))
+            self.Changed.Emit()
+            return
+        }
+        const waiting = cells.Read<playerState, bool>(self.state, fn(state playerState) bool { state.restartTimer != 0 })
+        if waiting return
+        const player = self.Clone()
+        const delay = cells.Read<playerState, u32>(self.state, fn(state playerState) u32 { state.restartDelay })
+        const id = sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture($player) {
+            const wanted = player.state.Edit(fn(&state playerState) bool {
+                state.restartTimer = 0
+                state.wanted
+            })
+            if wanted { player.Start() }
+            false
+        })
+        self.state.Edit(fn(&state playerState) void capture(id) { state.restartTimer = id })
+    }
+
+    /// Reads one line after the other for as long as the program runs.
+    fn readOutput(self, process sinty.CommandProcess, turn i32) void {
+        const player = self.Clone()
+        const source = process.Clone()
+        process.ReadLine(fn(line Option<String>) void capture($player, $source, turn) {
+            match line {
+                Some(content): {
+                    if !player.isCurrent(turn) return
+                    player.HandleLine(content)
+                    player.readOutput(source, turn)
+                }
+                None: {}
+            }
+        })
+    }
+
+    /// Learns the state of the program from a line of its log.
+    fn HandleLine(self, raw String) void {
+        const line = texts.Trim(raw)
+        if line == "" return
+        const place = text.Find(line, "https://accounts.spotify.com/")
+        match place {
+            Some(at): {
+                const rest = texts.Cut(texts.Slice(line, at, text.ByteLen(line)), " ")
+                self.offerSignIn(rest.Before)
+                return
+            }
+            None: {}
+        }
+        const low = texts.Lower(line)
+        if text.Contains(low, "failed to bind") || text.Contains(low, "address already in use") {
+            self.state.Edit(fn(&state playerState) void { state.pendingUrl = "" })
+            self.setError(tr("Another Spotify player is already signing in on this computer. Close it and try again."))
+            self.Changed.Emit()
+            return
+        }
+        if text.Contains(low, "authenticated as") || text.Contains(low, "connected to") || text.Contains(low, "logged in") {
+            self.state.Edit(fn(&state playerState) void {
+                state.signedIn = true
+                state.lastError = ""
+            })
+            self.Changed.Emit()
+            return
+        }
+        if text.Contains(low, "bad credentials") || text.Contains(low, "authentication failed") {
+            self.state.Edit(fn(&state playerState) void { state.signedIn = false })
+            self.setError(tr("Spotify did not accept the sign-in. Sign in again."))
+            if self.CacheFolder() != "" { discard gio.Unlink(self.credentialsPath()) }
+            self.Changed.Emit()
+            return
+        }
+        if text.Contains(low, "premium") {
+            self.setError(tr("Playing in Music needs Spotify Premium."))
+            self.Changed.Emit()
+            return
+        }
+        if text.Contains(low, "error") && self.LastError() == "" { self.setError(line) }
+    }
+
+    /// Asks for the sign-in a little later, unless the program goes on by itself.
+    fn offerSignIn(self, url String) void {
+        const older = self.state.Edit(fn(&state playerState) u32 capture(url) {
+            state.pendingUrl = text.Copy(url)
+            state.pendingTimer
+        })
+        if older != 0 { discard sit.RemoveSource(older) }
+        const player = self.Clone()
+        const id = sit.AddTimeout(sit.PriorityDefault(), 1500, fn() bool capture($player) {
+            const asked = player.state.Edit(fn(&state playerState) String {
+                const pending = replace state.pendingUrl with ""
+                state.pendingTimer = 0
+                const fresh = pending != "" && state.process.IsSome() && pending != state.shownUrl
+                if fresh { state.shownUrl = text.Copy(pending) }
+                const shown = if fresh { pending } else { "" }
+                shown
+            })
+            if asked != "" { player.AuthUrl.Emit(asked) }
+            false
+        })
+        self.state.Edit(fn(&state playerState) void capture(id) { state.pendingTimer = id })
+    }
+
+    fn Stop(self) void {
+        const timer = self.state.Edit(fn(&state playerState) u32 {
+            state.wanted = false
+            replace state.restartTimer with 0
+        })
+        if timer != 0 { discard sit.RemoveSource(timer) }
+        const running = self.state.Edit(fn(&state playerState) Option<sinty.CommandProcess> {
+            state.running = false
+            state.signedIn = false
+            replace state.process with .None
+        })
+        match running {
+            Some(process): { process.Terminate() }
+            None: {}
+        }
+        self.Changed.Emit()
+    }
+}
+
+/// Finds the player: the one the environment names, the one that came with the sources, or one of the system.
+fn findLibrespot() String {
+    const named = gio.GetenvValue("SINGULARITY_LIBRESPOT") else { "" }
+    if named != "" && gio.FileTest(named, gio.FileTestIsExecutable()) return named
+    const program = gio.FileReadLink("/proc/self/exe") else { "/usr/bin/singularity-music" }
+    const prefix = gio.PathDirname(gio.PathDirname(program))
+    const bundled = gio.BuildFilename(prefix, "libexec/singularity/librespot")
+    if gio.FileTest(bundled, gio.FileTestIsExecutable()) return bundled
+    gio.FindProgramInPath("librespot")
+}
+
+fn NewLibrespotProcess() LibrespotProcess {
+    LibrespotProcess {
+        state = cells.NewCell<playerState>(playerState {
+            binary = "" deviceName = "Singularity Music" cacheFolder = "" pcmPath = "" restartDelay = 2000 running = false signedIn = false
+            lastError = "" starts = 0 process = .None turn = 0 wanted = false restarts = cells.NewList<i64>(copyMoment, sameMoment)
+            restartTimer = 0 pendingUrl = "" pendingTimer = 0 shownUrl = ""
+        })
+        Changed = cells.NewSignal0() AuthUrl = cells.NewSignal<String>()
+    }
+}
+
+fn copyMoment(moment i64) i64 { moment }
+
+fn sameMoment(first i64, second i64) bool { first == second }
+
+/// Plays what Spotify sends inside the app, through librespot.
+struct LibrespotSource {
+    Source media.MediaSource
+    Process LibrespotProcess
+    Receiver media.LocalReceiver
+}
+
+fn librespotState(player LibrespotProcess) media.ReceiverState {
+    media.ReceiverState {
+        Installed = player.Binary() != "" Running = player.Running() SignedIn = player.SignedIn() || player.HasCredentials()
+        DeviceName = player.DeviceName() PcmPath = player.PcmPath() SampleRate = 44100 Channels = 2 StatusText = librespotStatus(player)
+    }
+}
+
+fn librespotStatus(player LibrespotProcess) String {
+    if player.Binary() == "" {
+        return tr("Install librespot to play Spotify in Music: your distribution's librespot package, or cargo install librespot.")
+    }
+    const problem = player.LastError()
+    if problem != "" return problem
+    if !player.Running() return tr("The Singularity Music player is stopped.")
+    if !player.SignedIn() && !player.HasCredentials() return tr("Sign in to Spotify to play in Music.")
+    tr("Spotify plays in Music through librespot, an unofficial player that uses your Premium account.")
+}
+
+/// Prepares the player for the app that uses it and starts it.
+fn openLibrespot(player LibrespotProcess) void {
+    const named = gio.GetenvValue("SINGULARITY_LIBRESPOT_NAME") else { "" }
+    player.Configure(
+        player.Binary(),
+        if named != "" { named } else { "Singularity Music" },
+        gio.BuildFilename(gio.XdgUserCacheDir(), "singularity-music/librespot"),
+        gio.BuildFilename(gio.XdgUserRuntimeDir(), "singularity-music/librespot.pcm")
+    )
+    player.Start()
+}
+
+fn NewLibrespotSource() LibrespotSource {
+    const player = NewLibrespotProcess()
+    player.Configure(findLibrespot(), "Singularity Music", "", "")
+    const read = player.Clone()
+    const running = player.Clone()
+    const receiver = media.NewLocalReceiver(
+        fn() media.ReceiverState capture($read) { librespotState(read) },
+        fn(on bool) void capture($running) { if on { running.Start() } else { running.Stop() } }
+    )
+    const told = receiver.Clone()
+    discard player.Changed.Connect(fn() void capture($told) { told.Changed() })
+    const asked = receiver.Clone()
+    discard player.AuthUrl.Connect(fn(url String) void capture($asked) { asked.SignInNeeded(url) })
+    const source = LibrespotSource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = LibrespotId() Title = tr("Spotify in Music") IconName = "singularity-account-music-service" Kinds = media.KindAudio()
+            Features = media.FeatureIsolated() AccountCapability = ""
+        })
+        Process = player.Clone() Receiver = receiver.Clone()
+    }
+    source.Source.SetReceiver(receiver)
+    const starting = player.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) {
+        discard host
+        openLibrespot(starting)
+    })
+    const stopping = player.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.Stop() })
+    source
+}

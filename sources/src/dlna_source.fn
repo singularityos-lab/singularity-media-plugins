@@ -1,0 +1,686 @@
+package singularity.mediaplugins
+
+import reals
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.mediasources as media
+import sinty.xmldoc as xml
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.format
+import std.net
+import std.text
+import std.time
+import texts
+
+fn DlnaId() String { "dlna" }
+
+fn dlnaPage() i32 { 100 }
+
+fn contentDirectory() String { "urn:schemas-upnp-org:service:ContentDirectory:1" }
+
+/// A media server of the network.
+struct DlnaServer implements col.Cloner<DlnaServer> {
+    Id String
+    Name String
+    Location String
+    ControlUrl String
+    IconUrl String
+
+    fn Clone(self) DlnaServer {
+        DlnaServer {
+            Id = text.Copy(self.Id) Name = text.Copy(self.Name) Location = text.Copy(self.Location) ControlUrl = text.Copy(self.ControlUrl)
+            IconUrl = text.Copy(self.IconUrl)
+        }
+    }
+}
+
+/// Something a media server lists.
+struct didlEntry implements col.Cloner<didlEntry> {
+    container bool
+    id String
+    title String
+    class String
+    artist String
+    album String
+    art String
+    address String
+    protocol String
+    durationMs i64
+    track i32
+    children i32
+
+    fn Clone(self) didlEntry {
+        didlEntry {
+            container = self.container id = text.Copy(self.id) title = text.Copy(self.title) class = text.Copy(self.class)
+            artist = text.Copy(self.artist) album = text.Copy(self.album) art = text.Copy(self.art) address = text.Copy(self.address)
+            protocol = text.Copy(self.protocol) durationMs = self.durationMs track = self.track children = self.children
+        }
+    }
+}
+
+fn readXml(content String) Option<xml.Document> { xml.Read(content, xml.NoNet() | xml.NoError() | xml.NoWarning()) }
+
+fn childNamed(parent xml.Node, name String) xml.Node {
+    if parent.IsNull() return xml.NoNode()
+    var node = parent.Children()
+    while !node.IsNull() {
+        if node.IsElement() && node.Named(name) return node
+        node = node.Next()
+    }
+    node
+}
+
+fn childText(parent xml.Node, name String) String { nodeText(childNamed(parent, name)) }
+
+fn nodeText(node xml.Node) String { if node.IsNull() { "" } else { texts.Trim(node.Content()) } }
+
+/// Completes an address that a server gave relative to its own.
+fn resolveAddress(base String, reference String) String {
+    if text.StartsWith(reference, "http://") || text.StartsWith(reference, "https://") return text.Copy(reference)
+    const full = gio.UriResolveRelativeEncoded(base, reference) else { return text.Copy(reference) }
+    full
+}
+
+/// Reads the description of a server, or gives nothing when it lists no media.
+fn ParseDescription(content String, location String) Option<DlnaServer> {
+    const document = readXml(content) else { return .None }
+    const root = document.Root()
+    const device = childNamed(root, "device")
+    if device.IsNull() return .None
+    const given = childText(root, "URLBase")
+    const base = if given != "" { given } else { text.Copy(location) }
+    const id = childText(device, "UDN")
+    var server = DlnaServer {
+        Id = if id != "" { id } else { text.Copy(location) } Name = childText(device, "friendlyName") Location = text.Copy(location)
+        ControlUrl = controlAddress(device, base) IconUrl = ""
+    }
+    const icons = childNamed(device, "iconList")
+    if !icons.IsNull() {
+        var icon = icons.Children()
+        while !icon.IsNull() {
+            if icon.IsElement() && (childText(icon, "mimetype") == "image/png" || server.IconUrl == "") {
+                server.IconUrl = resolveAddress(base, childText(icon, "url"))
+            }
+            icon = icon.Next()
+        }
+    }
+    if server.ControlUrl == "" return .None
+    .Some(server)
+}
+
+/// Finds where a device, or one inside it, takes the questions about its media.
+fn controlAddress(device xml.Node, base String) String {
+    const offered = childNamed(device, "serviceList")
+    if !offered.IsNull() {
+        var entry = offered.Children()
+        while !entry.IsNull() {
+            if entry.IsElement() && text.StartsWith(childText(entry, "serviceType"), "urn:schemas-upnp-org:service:ContentDirectory:") {
+                return resolveAddress(base, childText(entry, "controlURL"))
+            }
+            entry = entry.Next()
+        }
+    }
+    const devices = childNamed(device, "deviceList")
+    if devices.IsNull() return ""
+    var inner = devices.Children()
+    while !inner.IsNull() {
+        if inner.IsElement() {
+            const found = controlAddress(inner, base)
+            if found != "" return found
+        }
+        inner = inner.Next()
+    }
+    ""
+}
+
+/// Reads a length such as 0:03:20.500, in milliseconds.
+fn ParseUpnpDuration(value String) i64 {
+    const parts = texts.Split(value, 58)
+    if parts.Len() != 3 return 0
+    const seconds = sinty.TryParseDouble(parts.At(2)) else { 0.0 }
+    (wholeNumber(parts.At(0)) * 3600 + wholeNumber(parts.At(1)) * 60) * 1000 + reals.Whole(seconds * 1000.0)
+}
+
+fn wholeNumber(value String) i64 {
+    const number = sinty.TryParseInt64(texts.Trim(value)) else { 0 }
+    number
+}
+
+fn smallCount(value String, fallback i32) i32 {
+    const number = i32.From(wholeNumber(value)) else { fallback }
+    number
+}
+
+fn didlEntries(content String) col.Vec<didlEntry> {
+    var entries = col.NewVec<didlEntry>()
+    const document = readXml(content) else { return entries }
+    const root = document.Root()
+    if root.IsNull() return entries
+    var node = root.Children()
+    while !node.IsNull() {
+        if node.IsElement() && (node.Named("container") || node.Named("item")) { entries.Push(didlEntryOf(node)) }
+        node = node.Next()
+    }
+    entries
+}
+
+fn didlEntryOf(node xml.Node) didlEntry {
+    var entry = didlEntry {
+        container = node.Named("container") id = orEmpty(node.Prop("id")) title = "" class = "" artist = "" album = "" art = "" address = ""
+        protocol = "" durationMs = 0 track = 0 children = -1
+    }
+    match node.Prop("childCount") {
+        Some(count): { entry.children = smallCount(count, 0) }
+        None: {}
+    }
+    var field = node.Children()
+    while !field.IsNull() {
+        if field.IsElement() { entry = withField(entry, field) }
+        field = field.Next()
+    }
+    entry
+}
+
+fn withField($entry didlEntry, field xml.Node) didlEntry {
+    var filled = entry
+    const name = field.Name()
+    const value = nodeText(field)
+    if name == "title" { filled.title = text.Copy(value) }
+    if name == "class" { filled.class = text.Copy(value) }
+    if (name == "artist" || name == "creator") && filled.artist == "" { filled.artist = text.Copy(value) }
+    if name == "album" { filled.album = text.Copy(value) }
+    if name == "albumArtURI" && filled.art == "" { filled.art = text.Copy(value) }
+    if name == "originalTrackNumber" { filled.track = smallCount(value, 0) }
+    if name == "res" && filled.address == "" {
+        filled.address = text.Copy(value)
+        filled.protocol = orEmpty(field.Prop("protocolInfo"))
+        match field.Prop("duration") {
+            Some(length): { filled.durationMs = ParseUpnpDuration(length) }
+            None: {}
+        }
+    }
+    filled
+}
+
+fn envelope(name String, fields String, start i32) String {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" " +
+        "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:" + name + " xmlns:u=\"" + contentDirectory() + "\">" +
+        fields + "<Filter>*</Filter><StartingIndex>" + format.I32(start) + "</StartingIndex><RequestedCount>" + format.I32(dlnaPage()) +
+        "</RequestedCount><SortCriteria></SortCriteria></u:" + name + "></s:Body></s:Envelope>"
+}
+
+fn browseQuestion(id String, start i32) String {
+    envelope("Browse", "<ObjectID>" + gio.MarkupEscapeText(id) + "</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag>", start)
+}
+
+fn searchQuestion(criteria String) String {
+    envelope("Search", "<ContainerID>0</ContainerID><SearchCriteria>" + gio.MarkupEscapeText(criteria) + "</SearchCriteria>", 0)
+}
+
+/// What a server answered: the entries and how many there are.
+struct upnpAnswer {
+    entries col.Vec<didlEntry>
+    returned i32
+    total i32
+}
+
+fn readAnswer(content String) Option<upnpAnswer> {
+    const document = readXml(content) else { return .None }
+    var waiting = col.NewVec<xml.Node>()
+    waiting.Push(document.Root())
+    var answer = upnpAnswer { entries = col.NewVec<didlEntry>() returned = 0 total = 0 }
+    var good = false
+    var at = 0
+    while at < waiting.Len() {
+        var node = xml.NoNode()
+        waiting.Visit(at, fn(found xml.Node) void capture(&node) { node = found })
+        at += 1
+        if node.IsNull() continue
+        if node.IsElement() {
+            if node.Named("Result") {
+                answer.entries = didlEntries(nodeText(node))
+                good = true
+            }
+            if node.Named("NumberReturned") { answer.returned = smallCount(nodeText(node), 0) }
+            if node.Named("TotalMatches") { answer.total = smallCount(nodeText(node), 0) }
+        }
+        var child = node.Children()
+        while !child.IsNull() {
+            waiting.Push(child)
+            child = child.Next()
+        }
+    }
+    if !good return .None
+    .Some($answer)
+}
+
+/// Lists the addresses a server tells when it answers a search on the network.
+fn ParseSsdp(packet String) texts.List {
+    var locations = texts.NewList()
+    const lines = texts.Split(packet, 10)
+    var at = 0
+    while at < lines.Len() {
+        const line = texts.Trim(lines.At(at))
+        at += 1
+        if text.StartsWith(texts.Lower(line), "location:") { locations.Append(texts.Trim(texts.Slice(line, 9, text.ByteLen(line)))) }
+    }
+    locations
+}
+
+/// Asks the network for media servers and collects their addresses, one on each line. Blocks for a few seconds.
+fn searchNetwork(seconds i64) String {
+    const opened = net.OpenDatagram("0.0.0.0", 0, true) else { return "" }
+    var socket Option<own net.UdpSocket> = .Some($opened)
+    const question = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: " + format.I64(seconds) + "\r\nST: " +
+        contentDirectory() + "\r\nUSER-AGENT: Linux/1 UPnP/1.1 Singularity/0.1\r\n\r\n"
+    const speaker = replace socket with .None else { return "" }
+    const asking = spawn net.SendDatagram($speaker, "239.255.255.250", 1900, bytes.FromText(question))
+    const asked = $asking.wait()
+    const net.DatagramSendOutcome { Socket as back Value as sent } = asked
+    match sent {
+        Ok: {}
+        Err(_): { return "" }
+    }
+    socket = .Some($back)
+    const deadline = net.DeadlineAfter(time.Seconds(seconds + 1)) else { return "" }
+    var found = texts.NewList()
+    while true {
+        const listener = replace socket with .None else { break }
+        const listening = spawn net.ReceiveDatagramUntil($listener, 4096, deadline)
+        const heard = $listening.wait()
+        const net.DatagramReceiveOutcome { Socket as kept Value as value } = heard
+        const datagram = value else { break }
+        const locations = ParseSsdp(texts.Lossy(datagram.Data))
+        var at = 0
+        while at < locations.Len() {
+            if !found.Contains(locations.At(at)) { found.Append(text.Copy(locations.At(at))) }
+            at += 1
+        }
+        socket = .Some($kept)
+    }
+    texts.Join(found, "\n")
+}
+
+struct dlnaState {
+    host Option<media.MediaHost>
+    servers col.Map<DlnaServer>
+    locations texts.List
+    multicast bool
+    discovering bool
+    lastDiscovery i64
+    waiting sinty.Handlers
+}
+
+/// The music and the videos of the media servers of the network.
+struct DlnaSource implements col.Cloner<DlnaSource> {
+    Source media.MediaSource
+    state cells.Cell<dlnaState>
+
+    fn Clone(self) DlnaSource { DlnaSource { Source = self.Source.Clone() state = self.state.Clone() } }
+
+    /// Looks at these descriptions, and on the network only when asked to.
+    fn SetLocations(self, locations texts.List, multicast bool) void {
+        self.state.Edit(fn(&state dlnaState) void capture(locations, multicast) {
+            state.locations = sliceOf(locations, 0, locations.Len())
+            state.multicast = multicast
+        })
+    }
+
+    fn host(self) Option<media.MediaHost> {
+        cells.Read<dlnaState, Option<media.MediaHost>>(self.state, fn(state dlnaState) Option<media.MediaHost> {
+            cells.Kept<media.MediaHost>(state.host)
+        })
+    }
+
+    fn audio(self) bool {
+        const host = self.host() else { return true }
+        (host.Kinds() & media.KindAudio()) != 0
+    }
+
+    fn Servers(self) col.Vec<DlnaServer> {
+        cells.Read<dlnaState, col.Vec<DlnaServer>>(self.state, fn(state dlnaState) col.Vec<DlnaServer> {
+            var list = col.NewVec<DlnaServer>()
+            state.servers.Each(fn(id String, server DlnaServer) void capture(&list) {
+                discard id
+                list.Push(server.Clone())
+            })
+            list
+        })
+    }
+
+    fn server(self, id String) Option<DlnaServer> {
+        cells.Read<dlnaState, Option<DlnaServer>>(self.state, fn(state dlnaState) Option<DlnaServer> capture(id) {
+            col.Get<DlnaServer>(state.servers, id)
+        })
+    }
+
+    /// Finds the servers of the network, then goes on; a search that runs already is shared.
+    fn Discover(self, $done fn() void) void {
+        var pending Option<fn() void> = .Some($done)
+        const first = self.state.Edit(fn(&state dlnaState) bool capture(&pending) {
+            const next = replace pending with .None else { return false }
+            discard state.waiting.Add($next)
+            const idle = !state.discovering
+            state.discovering = true
+            idle
+        })
+        if !first return
+        const multicast = cells.Read<dlnaState, bool>(self.state, fn(state dlnaState) bool { state.multicast })
+        const known = cells.Read<dlnaState, String>(self.state, fn(state dlnaState) String { texts.Join(state.locations, "\n") })
+        const source = self.Clone()
+        discard sinty.RunWithResult<String>(
+            fn() String capture(multicast) { if multicast { searchNetwork(2) } else { "" } },
+            fn(heard String) void capture($source, $known) { source.visit(uniqueLines(known + "\n" + heard), 0, false) }
+        )
+    }
+
+    /// Reads the description of one server after the other.
+    fn visit(self, locations texts.List, at i32, fresh bool) void {
+        if at >= locations.Len() {
+            self.endDiscovery(fresh)
+            return
+        }
+        const source = self.Clone()
+        const rest = sliceOf(locations, 0, locations.Len())
+        const call = media.NewWebCall("GET", locations.At(at), hostAgent(self.host()))
+        const cancel = concurrent.NewCancellationSource()
+        media.RequestWeb(call, cancel.Token(), fn(reply Result<media.WebReply, media.MediaProblem>) void capture($source, $rest, at, fresh) {
+            const added = source.meet(reply, rest.At(at))
+            source.visit(rest, at + 1, fresh || added)
+        })
+    }
+
+    /// Keeps the server that answered and tells whether it is a new one.
+    fn meet(self, reply Result<media.WebReply, media.MediaProblem>, location String) bool {
+        match reply {
+            Ok(answer): {
+                if answer.Status != 200 return false
+                const server = ParseDescription(answer.Body, location) else { return false }
+                self.state.Edit(fn(&state dlnaState) bool capture(server) {
+                    const known = state.servers.Has(server.Id)
+                    state.servers.Set(server.Id, server.Clone())
+                    !known
+                })
+            }
+            Err(problem): {
+                gio.Debug("singularity-media-plugins", "dlna: " + location + ": " + problem.Message)
+                false
+            }
+        }
+    }
+
+    fn endDiscovery(self, fresh bool) void {
+        const now = gio.GetMonotonicTime()
+        const waiting = self.state.Edit(fn(&state dlnaState) sinty.HandlerBatch capture(now) {
+            state.lastDiscovery = now
+            state.discovering = false
+            const batch = state.waiting.Take()
+            state.waiting = sinty.NewHandlers()
+            batch
+        })
+        if fresh { self.Source.Changed() }
+        waiting.Call()
+    }
+
+    fn ask(
+        self,
+        server DlnaServer,
+        name String,
+        body String,
+        stop concurrent.Cancellation,
+        failed sinty.Callback<media.MediaProblem>,
+        $done fn(Option<upnpAnswer>) void
+    ) void {
+        var call = media.NewWebCall("POST", server.ControlUrl, hostAgent(self.host()))
+        call.SetHeader("SOAPACTION", "\"" + contentDirectory() + "#" + name + "\"")
+        call.SetHeader("Accept", "text/xml")
+        call.ContentType = "text/xml; charset=\"utf-8\""
+        call.Body = text.Copy(body)
+        const searching = name == "Search"
+        const failure = failed.Clone()
+        const title = text.Copy(server.Name)
+        media.RequestWeb(call, stop, fn(reply Result<media.WebReply, media.MediaProblem>) void capture(searching, $failure, $title, $done) {
+            match reply {
+                Ok(answer): {
+                    if answer.Status == 500 && searching {
+                        failure.Call(media.NewProblem(.Unsupported, tr("This server cannot search")))
+                        return
+                    }
+                    match media.CheckReply(answer, title) {
+                        Ok(_): { done(readAnswer(answer.Body)) }
+                        Err(problem): { failure.Call(problem) }
+                    }
+                }
+                Err(problem): { failure.Call(problem) }
+            }
+        })
+    }
+
+    fn browse(self, request media.PageRequest) void {
+        const stale = cells.Read<dlnaState, bool>(self.state, fn(state dlnaState) bool {
+            state.servers.Len() == 0 || gio.GetMonotonicTime() - state.lastDiscovery > 60000000
+        })
+        if !stale {
+            self.open(request.Node, media.PageOffset(request.Token), request.Stop, request.Done)
+            return
+        }
+        const source = self.Clone()
+        const node = text.Copy(request.Node)
+        const offset = media.PageOffset(request.Token)
+        const cancel = request.Stop.Clone()
+        const answer = request.Done.Clone()
+        self.Discover(fn() void capture($source, $node, offset, $cancel, $answer) { source.open(node, offset, cancel, answer) })
+    }
+
+    fn open(self, node String, offset i32, stop concurrent.Cancellation, answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>) void {
+        const servers = self.Servers()
+        if node == "" && servers.Len() != 1 {
+            var page = media.NewMediaPage(tr("Media Servers"))
+            if servers.Len() == 0 { page.Notice = dlnaReason() }
+            servers.Each(fn(at i32, server DlnaServer) void capture(&page) {
+                discard at
+                var item = media.NewMediaItem(DlnaId(), media.NodeOf(server.Id, "c", "0"), .Folder, server.Name)
+                item.ImageUrl = text.Copy(server.IconUrl)
+                page.Add($item)
+            })
+            answer.Call(.Ok($page))
+            return
+        }
+        const wanted = if node != "" { text.Copy(node) } else { onlyServerNode(servers) }
+        const parts = media.ParseNode(wanted) else {
+            answer.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+            return
+        }
+        const server = self.server(parts.LinkId) else {
+            answer.Call(.Err(media.NewProblem(.NotFound, tr("Media server not on the network"))))
+            return
+        }
+        const owner = server.Clone()
+        const waiting = answer.Clone()
+        const audio = self.audio()
+        const title = if parts.Id == "0" { text.Copy(server.Name) } else { "" }
+        self.ask(server, "Browse", browseQuestion(parts.Id, offset), stop, failing<media.MediaPage>(answer), fn(found Option<upnpAnswer>) void capture($owner, $waiting, audio, $title, offset) {
+            match found {
+                Some(listing): {
+                    var page = media.NewMediaPage(title)
+                    addEntries(owner, listing, audio, &page)
+                    page.Total = listing.total
+                    if listing.returned > 0 && offset + listing.returned < listing.total { page.NextToken = format.I32(offset + listing.returned) }
+                    waiting.Call(.Ok($page))
+                }
+                None: { waiting.Call(.Err(media.NewProblem(.Protocol, i18n.Fill1(tr("%s sent an unexpected answer"), owner.Name)))) }
+            }
+        })
+    }
+
+    fn search(self, request media.PageRequest) void {
+        const source = self.Clone()
+        const words = texts.Replace(request.Query, "\"", "")
+        const cancel = request.Stop.Clone()
+        const answer = request.Done.Clone()
+        const found = cells.NewCell<media.MediaPage>(media.NewMediaPage(tr("Results")))
+        if self.Servers().Len() > 0 {
+            self.searchFrom(self.Servers(), 0, words, found, cancel, answer)
+            return
+        }
+        self.Discover(fn() void capture($source, $words, $found, $cancel, $answer) {
+            source.searchFrom(source.Servers(), 0, words, found, cancel, answer)
+        })
+    }
+
+    /// Searches one server after the other; the ones that cannot search are passed over.
+    fn searchFrom(
+        self,
+        servers col.Vec<DlnaServer>,
+        at i32,
+        words String,
+        found cells.Cell<media.MediaPage>,
+        stop concurrent.Cancellation,
+        answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>
+    ) void {
+        if at >= servers.Len() {
+            answer.Call(.Ok(cells.Read<media.MediaPage, media.MediaPage>(found, fn(page media.MediaPage) media.MediaPage { page.Clone() })))
+            return
+        }
+        const audio = self.audio()
+        const criteria = "upnp:class derivedfrom \"" + wantedClass(audio) + "\" and (dc:title contains \"" + words + "\" or upnp:artist contains \"" + words +
+            "\" or upnp:album contains \"" + words + "\")"
+        const step = searchStep {
+            source = self.Clone() servers = col.CloneVec(servers) at = at words = text.Copy(words) found = found.Clone() stop = stop.Clone()
+            answer = answer.Clone()
+        }
+        const passing = step.Clone()
+        const failed = sinty.NewCallback<media.MediaProblem>(fn(problem media.MediaProblem) void capture($passing) {
+            match problem.Kind {
+                Unsupported: { passing.next() }
+                _: { passing.answer.Call(.Err(problem.Clone())) }
+            }
+        })
+        const server = col.At(servers, at)
+        const owner = server.Clone()
+        self.ask(server, "Search", searchQuestion(criteria), stop, failed, fn(listing Option<upnpAnswer>) void capture($step, $owner, audio) {
+            match listing {
+                Some(answered): {
+                    step.found.Edit(fn(&page media.MediaPage) void capture(owner, answered, audio) { addEntries(owner, answered, audio, &page) })
+                }
+                None: {}
+            }
+            step.next()
+        })
+    }
+}
+
+/// Where a search through the servers is.
+struct searchStep {
+    source DlnaSource
+    servers col.Vec<DlnaServer>
+    at i32
+    words String
+    found cells.Cell<media.MediaPage>
+    stop concurrent.Cancellation
+    answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>
+
+    fn Clone(self) searchStep {
+        searchStep {
+            source = self.source.Clone() servers = col.CloneVec(self.servers) at = self.at words = text.Copy(self.words) found = self.found.Clone()
+            stop = self.stop.Clone() answer = self.answer.Clone()
+        }
+    }
+
+    fn next(self) void { self.source.searchFrom(self.servers, self.at + 1, self.words, self.found, self.stop, self.answer) }
+}
+
+fn uniqueLines(content String) texts.List {
+    var kept = texts.NewList()
+    const lines = texts.Split(content, 10)
+    var at = 0
+    while at < lines.Len() {
+        const line = texts.Trim(lines.At(at))
+        at += 1
+        if line != "" && !kept.Contains(line) { kept.Append($line) }
+    }
+    kept
+}
+
+fn onlyServerNode(servers col.Vec<DlnaServer>) String {
+    const only = col.At(servers, 0)
+    media.NodeOf(only.Id, "c", "0")
+}
+
+fn wantedClass(audio bool) String { if audio { "object.item.audioItem" } else { "object.item.videoItem" } }
+
+fn addEntries(server DlnaServer, answer upnpAnswer, audio bool, &page media.MediaPage) void {
+    answer.entries.Each(fn(at i32, entry didlEntry) void capture(server, audio, &page) {
+        discard at
+        if entry.container || text.StartsWith(entry.class, wantedClass(audio)) { page.Add(dlnaItem(server, entry)) }
+    })
+}
+
+fn dlnaKind(entry didlEntry) media.ItemKind {
+    if !entry.container {
+        const kind media.ItemKind = if text.StartsWith(entry.class, "object.item.videoItem") { .Video } else { .Track }
+        return kind
+    }
+    if text.StartsWith(entry.class, "object.container.album") return .Album
+    if text.StartsWith(entry.class, "object.container.person") return .Artist
+    if text.StartsWith(entry.class, "object.container.playlistContainer") return .Playlist
+    if text.StartsWith(entry.class, "object.container.genre") return .Genre
+    .Folder
+}
+
+fn dlnaItem(server DlnaServer, entry didlEntry) media.MediaItem {
+    const id = media.NodeOf(server.Id, if entry.container { "c" } else { "i" }, entry.id)
+    var item = media.NewMediaItem(DlnaId(), id, dlnaKind(entry), entry.title)
+    item.Artist = text.Copy(entry.artist)
+    item.Album = text.Copy(entry.album)
+    item.Subtitle = text.Copy(entry.artist)
+    if entry.container && entry.children >= 0 { item.Subtitle = i18n.Fill1(trN("%d item", "%d items", entry.children), format.I32(entry.children)) }
+    item.TrackNumber = entry.track
+    item.DurationMs = entry.durationMs
+    item.ImageUrl = text.Copy(entry.art)
+    item.StreamUri = text.Copy(entry.address)
+    if !entry.container { item.SetExtra("protocol", entry.protocol) }
+    item.Attribution = text.Copy(server.Name)
+    item
+}
+
+fn dlnaReason() String { tr("No media servers found on this network.") }
+
+fn NewDlnaSource() DlnaSource {
+    const given = gio.GetenvValue("SINGULARITY_DLNA_LOCATIONS") else { "" }
+    const source = DlnaSource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = DlnaId() Title = tr("Media Servers") IconName = "network-workgroup-symbolic" Kinds = media.KindAudio() | media.KindVideo()
+            Features = media.FeatureBrowse() | media.FeatureSearch() | media.FeaturePlay() AccountCapability = ""
+        })
+        state = cells.NewCell<dlnaState>(dlnaState {
+            host = .None servers = col.NewMap<DlnaServer>() locations = uniqueLines(texts.Replace(given, ";", "\n")) multicast = true
+            discovering = false lastDiscovery = 0 waiting = sinty.NewHandlers()
+        })
+    }
+    const starting = source.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) {
+        starting.state.Edit(fn(&state dlnaState) void capture(host) { state.host = .Some(host.Clone()) })
+        starting.Discover(fn() void {})
+    })
+    const stopping = source.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.state.Edit(fn(&state dlnaState) void { state.host = .None }) })
+    const asked = source.Clone()
+    source.Source.SetTrouble(fn() String capture($asked) { if asked.Servers().Len() > 0 { "" } else { dlnaReason() } })
+    const browsing = source.Clone()
+    source.Source.SetBrowse(fn(request media.PageRequest) void capture($browsing) { browsing.browse(request) })
+    const searching = source.Clone()
+    source.Source.SetSearch(fn(request media.PageRequest) void capture($searching) { searching.search(request) })
+    source.Source.SetResolve(fn(request media.PlayRequest) void {
+        if request.Item.StreamUri == "" {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("The server offers no stream for this item"))))
+            return
+        }
+        request.Done.Call(.Ok(media.StreamPlayback(request.Item.StreamUri)))
+    })
+    source
+}

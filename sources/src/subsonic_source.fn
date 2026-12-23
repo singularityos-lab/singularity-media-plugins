@@ -1,0 +1,509 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sinty.mediasources as media
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+fn SubsonicId() String { "subsonic" }
+
+fn SubsonicVersion() String { "1.16.1" }
+
+fn subsonicPage() i32 { 60 }
+
+/// How many songs a search asks for at a time.
+fn subsonicFound() i32 { 40 }
+
+struct subsonicState { keys col.Map<sinty.AccountsCredentials> }
+
+/// The music of the Navidrome and Subsonic servers of a person.
+struct SubsonicSource implements col.Cloner<SubsonicSource> {
+    Source media.MediaSource
+    base accountBase
+    state cells.Cell<subsonicState>
+
+    fn Clone(self) SubsonicSource { SubsonicSource { Source = self.Source.Clone() base = self.base.Clone() state = self.state.Clone() } }
+
+    /// Uses these accounts in place of the ones of the desktop.
+    fn SetLinks(self, links col.Vec<media.AccountLink>) void { self.base.setLinks(links) }
+
+    fn start(self, host media.MediaHost) void {
+        const source = self.Clone()
+        self.base.start(host, fn() void capture($source) {
+            source.state.Edit(fn(&state subsonicState) void { state.keys = col.NewMap<sinty.AccountsCredentials>() })
+            source.Source.Changed()
+        })
+    }
+
+    fn links(self) col.Vec<media.AccountLink> { self.base.links(.Music) }
+
+    /// Reads the password of an account once, then goes on.
+    fn unlock(self, link media.AccountLink, failed sinty.Callback<media.MediaProblem>, $done fn() void) void {
+        const known = cells.Read<subsonicState, bool>(self.state, fn(state subsonicState) bool capture(link) { state.keys.Has(link.Id) })
+        if known {
+            done()
+            return
+        }
+        const source = self.Clone()
+        const id = text.Copy(link.Id)
+        const failure = failed.Clone()
+        link.Credentials(.Music, false, fn(answer Result<sinty.AccountsCredentials, media.MediaProblem>) void capture($source, $id, $failure, $done) {
+            match answer {
+                Ok(credentials): {
+                    source.state.Edit(fn(&state subsonicState) void capture(id, credentials) {
+                        state.keys.Set(id, sinty.AccountsCredentials {
+                            Username = text.Copy(credentials.Username) Secret = text.Copy(credentials.Secret) Mechanism = text.Copy(credentials.Mechanism)
+                        })
+                    })
+                    done()
+                }
+                Err(problem): { failure.Call(problem) }
+            }
+        })
+    }
+
+    /// Writes the signed address of a method; the account has to be unlocked.
+    fn address(self, link media.AccountLink, method String, parameters col.Map<String>) String {
+        const signed = cells.Read<subsonicState, String>(self.state, fn(state subsonicState) String capture(link) {
+            var query = ""
+            discard state.keys.Visit(link.Id, fn(credentials sinty.AccountsCredentials) void capture(&query) {
+                query = SubsonicAuthQuery(credentials.Username, credentials.Secret, subsonicSalt())
+            })
+            query
+        })
+        const url = media.TrimSlash(link.Endpoint("subsonic", link.Server)) + "/rest/" + method + "?" + signed
+        if parameters.Len() == 0 { url } else { url + "&" + media.WebQuery(parameters) }
+    }
+
+    fn cover(self, link media.AccountLink, &fields json.Members) String {
+        const id = media.WebText(&fields, "coverArt", "")
+        if id == "" { "" } else { self.address(link, "getCoverArt", pairs("id", id, "size", "400")) }
+    }
+
+    /// Calls a method of the server and reads its answer.
+    fn call(
+        self,
+        link media.AccountLink,
+        method String,
+        parameters col.Map<String>,
+        stop concurrent.Cancellation,
+        failed sinty.Callback<media.MediaProblem>,
+        $use fn(&json.Members) void
+    ) void {
+        const source = self.Clone()
+        const account = link.Clone()
+        const name = text.Copy(method)
+        const query = col.CloneMap(parameters)
+        const cancel = stop.Clone()
+        const failure = failed.Clone()
+        const next = newReader($use)
+        self.unlock(link, failed, fn() void capture($source, $account, $name, $query, $cancel, $failure, $next) {
+            const request = media.NewWebCall("GET", source.address(account, name, query), source.base.agent())
+            const checking = source.Clone()
+            const owner = account.Clone()
+            const refused = failure.Clone()
+            const after = next.Clone()
+            fetchMembers(request, "Subsonic", cancel, failure, fn(&fields json.Members) void capture($checking, $owner, $refused, $after) {
+                checking.receive(owner, &fields, refused, after)
+            })
+        })
+    }
+
+    fn receive(self, link media.AccountLink, &fields json.Members, failed sinty.Callback<media.MediaProblem>, next reader) void {
+        if !fields.Has("subsonic-response") {
+            failed.Call(media.NewProblem(.Protocol, tr("Not a Subsonic server")))
+            return
+        }
+        var root = media.WebObject(&fields, "subsonic-response")
+        if media.WebText(&root, "status", "") == "ok" {
+            next.Call(&root)
+            return
+        }
+        var problem = media.WebObject(&root, "error")
+        const code = media.WebNumber(&problem, "code", 0)
+        if code == 40 || code == 41 || code == 44 {
+            self.state.Edit(fn(&state subsonicState) void capture(link) { discard state.keys.Remove(link.Id) })
+            const failure = failed.Clone()
+            link.ReportProblem(.Music, fn() void capture($failure) {
+                failure.Call(media.NewProblem(.AuthFailed, tr("The server refused the user name or password. Enter it again in Online Accounts.")))
+            })
+            return
+        }
+        if code == 70 {
+            failed.Call(media.NewProblem(.NotFound, media.WebText(&problem, "message", tr("Not found"))))
+            return
+        }
+        failed.Call(media.NewProblem(.Protocol, media.WebText(&problem, "message", tr("The server reported an error"))))
+    }
+
+    fn song(self, link media.AccountLink, &fields json.Members) media.MediaItem {
+        const id = media.NodeOf(link.Id, "song", media.WebText(&fields, "id", ""))
+        var item = media.NewMediaItem(SubsonicId(), id, .Track, media.WebText(&fields, "title", ""))
+        item.Artist = media.WebText(&fields, "artist", "")
+        item.Album = media.WebText(&fields, "album", "")
+        item.Subtitle = text.Copy(item.Artist)
+        item.TrackNumber = smallNumber(&fields, "track", 0)
+        item.Year = smallNumber(&fields, "year", 0)
+        item.DurationMs = media.WebNumber(&fields, "duration", 0) * 1000
+        item.ImageUrl = self.cover(link, &fields)
+        item.Attribution = "Navidrome"
+        item
+    }
+
+    fn album(self, link media.AccountLink, &fields json.Members) media.MediaItem {
+        const id = media.NodeOf(link.Id, "album", media.WebText(&fields, "id", ""))
+        const title = media.WebText(&fields, "title", "")
+        var item = media.NewMediaItem(SubsonicId(), id, .Album, media.WebText(&fields, "name", title))
+        item.Artist = media.WebText(&fields, "artist", "")
+        item.Year = smallNumber(&fields, "year", 0)
+        item.Subtitle = if item.Artist != "" { artistAndYear(item.Artist, item.Year) } else { "" }
+        item.ImageUrl = self.cover(link, &fields)
+        item
+    }
+
+    fn addAlbums(self, link media.AccountLink, &fields json.Members, &page media.MediaPage) void {
+        discard eachObject(&fields, "album", fn(&entry json.Members) void capture(self, link, &page) { page.Add(self.album(link, &entry)) })
+    }
+
+    fn addSongs(self, link media.AccountLink, &fields json.Members, key String, &page media.MediaPage) i32 {
+        eachObject(&fields, key, fn(&entry json.Members) void capture(self, link, &page) { page.Add(self.song(link, &entry)) })
+    }
+
+    fn root(self, link media.AccountLink) media.MediaPage {
+        var page = media.NewMediaPage(if self.links().Len() > 1 { text.Copy(link.Title) } else { "Navidrome" })
+        page.Add(subsonicFolder(link, "albums", tr("Albums")))
+        page.Add(subsonicFolder(link, "artists", tr("Artists")))
+        page.Add(subsonicFolder(link, "playlists", tr("Playlists")))
+        page.Add(subsonicFolder(link, "starred", tr("Favorites")))
+        page.Add(subsonicFolder(link, "recent", tr("Recently Added")))
+        page
+    }
+
+    fn browse(self, request media.PageRequest) void {
+        const all = self.links()
+        if all.Len() == 0 {
+            request.Done.Call(.Ok(accountsPage("Navidrome", subsonicReason())))
+            return
+        }
+        if request.Node == "" {
+            if all.Len() == 1 {
+                request.Done.Call(.Ok(self.root(col.At(all, 0))))
+                return
+            }
+            var page = media.NewMediaPage("Navidrome")
+            all.Each(fn(at i32, link media.AccountLink) void capture(&page) {
+                discard at
+                page.Add(subsonicFolder(link, "server", link.Title))
+            })
+            request.Done.Call(.Ok($page))
+            return
+        }
+        const node = media.ParseNode(request.Node) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+            return
+        }
+        const link = linkOf(all, node.LinkId) else {
+            request.Done.Call(.Err(media.NewProblem(.NeedsAccount, subsonicReason())))
+            return
+        }
+        if node.Kind == "server" {
+            request.Done.Call(.Ok(self.root(link)))
+            return
+        }
+        self.open(link, node.Kind, node.Id, media.PageOffset(request.Token), request)
+    }
+
+    /// Calls a method and answers with the page that build makes of it.
+    fn show(
+        self,
+        link media.AccountLink,
+        method String,
+        parameters col.Map<String>,
+        request media.PageRequest,
+        $build fn(SubsonicSource, media.AccountLink, &json.Members) media.MediaPage
+    ) void {
+        const source = self.Clone()
+        const account = link.Clone()
+        const answer = request.Done.Clone()
+        self.call(link, method, parameters, request.Stop, failing<media.MediaPage>(request.Done), fn(&fields json.Members) void capture($source, $account, $answer, $build) {
+            answer.Call(.Ok(build(source, account, &fields)))
+        })
+    }
+
+    fn open(self, link media.AccountLink, kind String, id String, offset i32, request media.PageRequest) void {
+        if kind == "albums" || kind == "recent" {
+            const recent = kind == "recent"
+            var query = pairs("type", if recent { "newest" } else { "alphabeticalByName" }, "size", format.I32(subsonicPage()))
+            query.Set("offset", format.I32(offset))
+            self.show(link, "getAlbumList2", query, request, fn(source SubsonicSource, account media.AccountLink, &fields json.Members) media.MediaPage capture(recent, offset) {
+                var page = media.NewMediaPage(if recent { tr("Recently Added") } else { tr("Albums") })
+                var list = media.WebObject(&fields, "albumList2")
+                source.addAlbums(account, &list, &page)
+                if page.Items.Len() == subsonicPage() && !recent { page.NextToken = format.I32(offset + subsonicPage()) }
+                page
+            })
+            return
+        }
+        if kind == "artists" {
+            self.show(link, "getArtists", col.NewMap<String>(), request, artistsPage)
+            return
+        }
+        if kind == "artist" {
+            self.show(link, "getArtist", pairs("id", id, "", ""), request, artistPage)
+            return
+        }
+        if kind == "album" {
+            self.show(link, "getAlbum", pairs("id", id, "", ""), request, albumPage)
+            return
+        }
+        if kind == "playlists" {
+            self.show(link, "getPlaylists", col.NewMap<String>(), request, playlistsPage)
+            return
+        }
+        if kind == "playlist" {
+            self.show(link, "getPlaylist", pairs("id", id, "", ""), request, playlistPage)
+            return
+        }
+        if kind == "starred" {
+            self.show(link, "getStarred2", col.NewMap<String>(), request, starredPage)
+            return
+        }
+        request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+    }
+
+    fn search(self, request media.PageRequest) void {
+        const found = cells.NewCell<media.MediaPage>(media.NewMediaPage(tr("Results")))
+        self.searchFrom(self.links(), 0, request.Query, media.PageOffset(request.Token), found, request.Stop, request.Done)
+    }
+
+    /// Searches one server after the other and answers with what all of them found.
+    fn searchFrom(
+        self,
+        links col.Vec<media.AccountLink>,
+        at i32,
+        words String,
+        offset i32,
+        found cells.Cell<media.MediaPage>,
+        stop concurrent.Cancellation,
+        answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>
+    ) void {
+        if at >= links.Len() {
+            answer.Call(.Ok(cells.Read<media.MediaPage, media.MediaPage>(found, fn(page media.MediaPage) media.MediaPage { page.Clone() })))
+            return
+        }
+        const link = col.At(links, at)
+        var query = pairs("query", words, "songCount", format.I32(subsonicFound()))
+        query.Set("songOffset", format.I32(offset))
+        const source = self.Clone()
+        const others = col.CloneVec(links)
+        const same = text.Copy(words)
+        const results = found.Clone()
+        const cancel = stop.Clone()
+        const last = answer.Clone()
+        const account = link.Clone()
+        self.call(link, "search3", query, stop, failing<media.MediaPage>(answer), fn(&fields json.Members) void capture($source, $others, at, $same, offset, $results, $cancel, $last, $account) {
+            var part = media.NewMediaPage("")
+            var listed = media.WebObject(&fields, "searchResult3")
+            if offset == 0 {
+                discard eachObject(&listed, "artist", fn(&entry json.Members) void capture(&part, account) { part.Add(subsonicArtist(account, &entry)) })
+                source.addAlbums(account, &listed, &part)
+            }
+            if source.addSongs(account, &listed, "song", &part) == subsonicFound() { part.NextToken = format.I32(offset + subsonicFound()) }
+            appendPage(results, part)
+            source.searchFrom(others, at + 1, same, offset, results, cancel, last)
+        })
+    }
+
+    fn resolve(self, request media.PlayRequest) void {
+        const node = media.ParseNode(request.Item.Id) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Unknown item"))))
+            return
+        }
+        if node.Kind != "song" {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Unknown item"))))
+            return
+        }
+        const link = linkOf(self.links(), node.LinkId) else {
+            request.Done.Call(.Err(media.NewProblem(.NeedsAccount, subsonicReason())))
+            return
+        }
+        const source = self.Clone()
+        const account = link.Clone()
+        const id = text.Copy(node.Id)
+        const answer = request.Done.Clone()
+        self.unlock(link, failing<media.Playback>(request.Done), fn() void capture($source, $account, $id, $answer) {
+            answer.Call(.Ok(media.StreamPlayback(source.address(account, "stream", pairs("id", id, "", "")))))
+        })
+    }
+
+    /// Tells the server what plays, or that a song was heard.
+    fn scrobble(self, request media.ListenRequest) void {
+        const node = media.ParseNode(request.Item.Id) else {
+            request.Done.Call(.Ok(true))
+            return
+        }
+        if request.Item.SourceId != SubsonicId() || node.Kind != "song" {
+            request.Done.Call(.Ok(true))
+            return
+        }
+        const link = linkOf(self.links(), node.LinkId) else {
+            request.Done.Call(.Ok(true))
+            return
+        }
+        const answer = request.Done.Clone()
+        const query = pairs("id", node.Id, "submission", if request.PlayedMs >= 0 { "true" } else { "false" })
+        self.call(link, "scrobble", query, request.Stop, failing<bool>(request.Done), fn(&fields json.Members) void capture($answer) {
+            discard fields.Len()
+            answer.Call(.Ok(true))
+        })
+    }
+}
+
+/// Adds the items of a page to the ones found so far.
+fn appendPage(found cells.Cell<media.MediaPage>, part media.MediaPage) void {
+    found.Edit(fn(&page media.MediaPage) void capture(part) {
+        part.Items.Each(fn(at i32, item media.MediaItem) void capture(&page) {
+            discard at
+            page.Add(item.Clone())
+        })
+        if part.NextToken != "" { page.NextToken = text.Copy(part.NextToken) }
+    })
+}
+
+/// Makes the parameters of a request; a pair without a name is left out.
+fn pairs(first String, firstValue String, second String, secondValue String) col.Map<String> {
+    var made = col.NewMap<String>()
+    if first != "" { made.Set(first, text.Copy(firstValue)) }
+    if second != "" { made.Set(second, text.Copy(secondValue)) }
+    made
+}
+
+/// Writes the parameters that sign a request without showing the password.
+fn SubsonicAuthQuery(user String, secret String, salt String) String {
+    var query = pairs("u", user, "t", gio.ComputeChecksumForString(.Md5, secret + salt))
+    query.Set("s", text.Copy(salt))
+    query.Set("v", SubsonicVersion())
+    query.Set("c", "singularity")
+    query.Set("f", "json")
+    media.WebQuery(query)
+}
+
+fn subsonicSalt() String {
+    const letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    var salt = ""
+    var at = 0
+    while at < 12 {
+        salt += cells.Substring(letters, gio.RandomIntRange(0, 36), 1)
+        at += 1
+    }
+    salt
+}
+
+fn subsonicReason() String { tr("Add your Navidrome or Subsonic server in Online Accounts.") }
+
+fn subsonicFolder(link media.AccountLink, kind String, title String) media.MediaItem {
+    var item = media.NewMediaItem(SubsonicId(), media.NodeOf(link.Id, kind, ""), .Folder, title)
+    const icon = folderIcon(kind)
+    if icon != "" { item.SetExtra("icon", icon) }
+    item
+}
+
+fn subsonicArtist(link media.AccountLink, &fields json.Members) media.MediaItem {
+    const id = media.NodeOf(link.Id, "artist", media.WebText(&fields, "id", ""))
+    var item = media.NewMediaItem(SubsonicId(), id, .Artist, media.WebText(&fields, "name", ""))
+    const count = smallNumber(&fields, "albumCount", 0)
+    if count > 0 { item.Subtitle = i18n.Fill1(trN("%d album", "%d albums", count), format.I32(count)) }
+    item
+}
+
+fn artistsPage(source SubsonicSource, link media.AccountLink, &fields json.Members) media.MediaPage {
+    discard source
+    var page = media.NewMediaPage(tr("Artists"))
+    var listed = media.WebObject(&fields, "artists")
+    discard eachObject(&listed, "index", fn(&letter json.Members) void capture(&page, link) {
+        discard eachObject(&letter, "artist", fn(&entry json.Members) void capture(&page, link) { page.Add(subsonicArtist(link, &entry)) })
+    })
+    page.Total = page.Items.Len()
+    page
+}
+
+fn artistPage(source SubsonicSource, link media.AccountLink, &fields json.Members) media.MediaPage {
+    var artist = media.WebObject(&fields, "artist")
+    var page = media.NewMediaPage(media.WebText(&artist, "name", ""))
+    source.addAlbums(link, &artist, &page)
+    page
+}
+
+fn albumPage(source SubsonicSource, link media.AccountLink, &fields json.Members) media.MediaPage {
+    var album = media.WebObject(&fields, "album")
+    var page = media.NewMediaPage(media.WebText(&album, "name", ""))
+    discard source.addSongs(link, &album, "song", &page)
+    page
+}
+
+fn playlistsPage(source SubsonicSource, link media.AccountLink, &fields json.Members) media.MediaPage {
+    var page = media.NewMediaPage(tr("Playlists"))
+    var listed = media.WebObject(&fields, "playlists")
+    discard eachObject(&listed, "playlist", fn(&entry json.Members) void capture(&page, source, link) {
+        const id = media.NodeOf(link.Id, "playlist", media.WebText(&entry, "id", ""))
+        var item = media.NewMediaItem(SubsonicId(), id, .Playlist, media.WebText(&entry, "name", ""))
+        const count = smallNumber(&entry, "songCount", 0)
+        item.Subtitle = i18n.Fill1(trN("%d song", "%d songs", count), format.I32(count))
+        item.ImageUrl = source.cover(link, &entry)
+        page.Add($item)
+    })
+    page
+}
+
+fn playlistPage(source SubsonicSource, link media.AccountLink, &fields json.Members) media.MediaPage {
+    var playlist = media.WebObject(&fields, "playlist")
+    var page = media.NewMediaPage(media.WebText(&playlist, "name", ""))
+    discard source.addSongs(link, &playlist, "entry", &page)
+    page
+}
+
+fn starredPage(source SubsonicSource, link media.AccountLink, &fields json.Members) media.MediaPage {
+    var starred = media.WebObject(&fields, "starred2")
+    var page = media.NewMediaPage(tr("Favorites"))
+    source.addAlbums(link, &starred, &page)
+    discard source.addSongs(link, &starred, "song", &page)
+    page
+}
+
+fn NewSubsonicSource() SubsonicSource {
+    const features = media.FeatureBrowse() | media.FeatureSearch() | media.FeaturePlay() | media.FeatureScrobble()
+    const source = SubsonicSource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = SubsonicId() Title = "Navidrome" IconName = "network-server-symbolic" Kinds = media.KindAudio() Features = features
+            AccountCapability = "music"
+        })
+        base = newAccountBase("subsonic")
+        state = cells.NewCell<subsonicState>(subsonicState { keys = col.NewMap<sinty.AccountsCredentials>() })
+    }
+    const starting = source.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) { starting.start(host) })
+    const stopping = source.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.base.stop() })
+    const asked = source.Clone()
+    source.Source.SetTrouble(fn() String capture($asked) { if asked.links().Len() > 0 { "" } else { subsonicReason() } })
+    const browsing = source.Clone()
+    source.Source.SetBrowse(fn(request media.PageRequest) void capture($browsing) { browsing.browse(request) })
+    const searching = source.Clone()
+    source.Source.SetSearch(fn(request media.PageRequest) void capture($searching) { searching.search(request) })
+    const resolving = source.Clone()
+    source.Source.SetResolve(fn(request media.PlayRequest) void capture($resolving) { resolving.resolve(request) })
+    const enabled = source.Clone()
+    const listening = source.Clone()
+    source.Source.SetScrobbler(
+        fn() bool capture($enabled) { enabled.links().Len() > 0 },
+        fn(request media.ListenRequest) void capture($listening) { listening.scrobble(request) }
+    )
+    source
+}

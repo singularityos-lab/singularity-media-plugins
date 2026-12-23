@@ -1,0 +1,125 @@
+package singularity.mediaplugins
+
+import sinty.collections as col
+import sinty.mediasources as media
+import sinty.xmldoc as xml
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// A file or a folder of a WebDAV server.
+struct davEntry implements col.Cloner<davEntry> {
+    href String
+    folder bool
+    contentType String
+
+    fn Clone(self) davEntry { davEntry { href = text.Copy(self.href) folder = self.folder contentType = text.Copy(self.contentType) } }
+}
+
+fn davSpace() String { "DAV:" }
+
+/// What a listing asks for.
+fn davQuestion() String {
+    "<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:displayname/><d:resourcetype/><d:getcontenttype/><d:getcontentlength/></d:prop></d:propfind>"
+}
+
+/// Asks for what a folder holds.
+fn davCall(url String, authorization String, agent String) media.WebCall {
+    var call = media.NewWebCall("PROPFIND", url, agent)
+    call.SetHeader("Authorization", authorization)
+    call.SetHeader("Depth", "1")
+    call.SetHeader("Accept", "application/xml")
+    call.ContentType = "application/xml; charset=utf-8"
+    call.Body = davQuestion()
+    call
+}
+
+fn isDav(node xml.Node, name String) bool { node.IsElementNamed(name) && text.Equal(orEmpty(node.NsHref()), davSpace()) }
+
+fn orEmpty(value Option<String>) String {
+    match value {
+        Some(found): text.Copy(found)
+        None: ""
+    }
+}
+
+/// Reads the answer to a listing.
+fn davEntries(content String) col.Vec<davEntry> {
+    var entries = col.NewVec<davEntry>()
+    const document = xml.Read(content, xml.NoNet() | xml.NoError() | xml.NoWarning()) else { return entries }
+    var node = document.Root().Children()
+    while !node.IsNull() {
+        if isDav(node, "response") { entries.Push(davEntryOf(node)) }
+        node = node.Next()
+    }
+    entries
+}
+
+fn davEntryOf(response xml.Node) davEntry {
+    var entry = davEntry { href = "" folder = false contentType = "" }
+    var node = response.Children()
+    while !node.IsNull() {
+        if isDav(node, "href") { entry.href = texts.Trim(node.Content()) }
+        if isDav(node, "propstat") && propertiesFound(node) { readProperties(node, &entry) }
+        node = node.Next()
+    }
+    entry
+}
+
+/// Tells whether the server has the properties of a group.
+fn propertiesFound(group xml.Node) bool {
+    var node = group.Children()
+    while !node.IsNull() {
+        if isDav(node, "status") {
+            const words = texts.Split(texts.Trim(node.Content()), 32)
+            return words.Len() < 2 || text.StartsWith(words.At(1), "2")
+        }
+        node = node.Next()
+    }
+    true
+}
+
+fn readProperties(group xml.Node, &entry davEntry) void {
+    var node = group.Children()
+    while !node.IsNull() {
+        if isDav(node, "prop") {
+            var property = node.Children()
+            while !property.IsNull() {
+                if isDav(property, "resourcetype") { entry.folder = holdsCollection(property) }
+                if isDav(property, "getcontenttype") { entry.contentType = texts.Trim(property.Content()) }
+                property = property.Next()
+            }
+        }
+        node = node.Next()
+    }
+}
+
+fn holdsCollection(kind xml.Node) bool {
+    var node = kind.Children()
+    while !node.IsNull() {
+        if isDav(node, "collection") return true
+        node = node.Next()
+    }
+    false
+}
+
+/// The scheme, host and port of an address.
+fn originOf(url String) String {
+    const parts = gio.ParseUri(url) else { return text.Copy(url) }
+    const host = parts.Scheme + "://" + orEmpty(parts.Host)
+    if parts.Port > 0 { host + ":" + format.I32(parts.Port) } else { host }
+}
+
+/// The path of an address without its escapes.
+fn decodedPath(href String) String {
+    const path = if text.StartsWith(href, "http") { texts.Slice(href, text.ByteLen(originOf(href)), text.ByteLen(href)) } else { text.Copy(href) }
+    decoded(path)
+}
+
+fn decoded(value String) String {
+    const plain = gio.UriUnescape(value, "", false) else { return text.Copy(value) }
+    plain
+}
+
+fn escapedName(name String) String { gio.UriEscapeString(name, "", false) }

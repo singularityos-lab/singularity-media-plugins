@@ -1,0 +1,79 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.mediasources as media
+import std.text
+
+struct baseState {
+    host Option<media.MediaHost>
+    handler i32
+    links Option<col.Vec<media.AccountLink>>
+}
+
+/// The app that uses a source and the accounts the source works with.
+struct accountBase implements col.Cloner<accountBase> {
+    provider String
+    state cells.Cell<baseState>
+
+    fn Clone(self) accountBase { accountBase { provider = text.Copy(self.provider) state = self.state.Clone() } }
+
+    /// Uses these accounts in place of the ones of the desktop.
+    fn setLinks(self, links col.Vec<media.AccountLink>) void {
+        self.state.Edit(fn(&state baseState) void capture(links) { state.links = .Some(col.CloneVec(links)) })
+    }
+
+    fn host(self) Option<media.MediaHost> {
+        cells.Read<baseState, Option<media.MediaHost>>(self.state, fn(state baseState) Option<media.MediaHost> {
+            cells.Kept<media.MediaHost>(state.host)
+        })
+    }
+
+    /// The name the app gives itself on the web.
+    fn agent(self) String {
+        const host = self.host() else { return "" }
+        host.UserAgent()
+    }
+
+    /// Keeps the app and calls changed after its accounts changed.
+    fn start(self, host media.MediaHost, $changed fn() void) void {
+        const handler = host.OnAccountsChanged($changed)
+        self.state.Edit(fn(&state baseState) void capture(host, handler) {
+            state.host = .Some(host.Clone())
+            state.handler = handler
+        })
+    }
+
+    fn stop(self) void {
+        const host = self.host() else { return }
+        host.DisconnectAccountsChanged(cells.Read<baseState, i32>(self.state, fn(state baseState) i32 { state.handler }))
+        self.state.Edit(fn(&state baseState) void { state.host = .None })
+    }
+
+    /// Lists the accounts of the provider that offer a capability.
+    fn links(self, capability sinty.AccountsCapability) col.Vec<media.AccountLink> {
+        const given = cells.Read<baseState, Option<col.Vec<media.AccountLink>>>(
+            self.state,
+            fn(state baseState) Option<col.Vec<media.AccountLink>> { keptLinks(state.links) }
+        )
+        match given {
+            Some(links): links
+            None: {
+                const host = self.host() else { return col.NewVec<media.AccountLink>() }
+                media.FindAccountLinks(host, capability, self.provider)
+            }
+        }
+    }
+}
+
+fn newAccountBase(provider String) accountBase {
+    accountBase { provider = text.Copy(provider) state = cells.NewCell<baseState>(baseState { host = .None handler = -1 links = .None }) }
+}
+
+fn keptLinks(links Option<col.Vec<media.AccountLink>>) Option<col.Vec<media.AccountLink>> {
+    match links {
+        Some(found): .Some(col.CloneVec(found))
+        None: .None
+    }
+}

@@ -1,0 +1,671 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sinty.mediasources as media
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+fn JellyfinId() String { "jellyfin" }
+
+fn jellyfinPage() i32 { 60 }
+
+struct jellyfinState {
+    tokens col.Map<String>
+    users col.Map<String>
+}
+
+/// The music and the videos of the Jellyfin servers of a person.
+struct JellyfinSource implements col.Cloner<JellyfinSource> {
+    Source media.MediaSource
+    base accountBase
+    state cells.Cell<jellyfinState>
+
+    fn Clone(self) JellyfinSource { JellyfinSource { Source = self.Source.Clone() base = self.base.Clone() state = self.state.Clone() } }
+
+    /// Uses these accounts in place of the ones of the desktop.
+    fn SetLinks(self, links col.Vec<media.AccountLink>) void { self.base.setLinks(links) }
+
+    fn start(self, host media.MediaHost) void {
+        const source = self.Clone()
+        self.base.start(host, fn() void capture($source) {
+            source.state.Edit(fn(&state jellyfinState) void { state.tokens = col.NewMap<String>() })
+            source.Source.Changed()
+        })
+        self.Source.SetAccountCapability(if self.audio() { "music" } else { "videos" })
+    }
+
+    /// Tells whether the app wants music, and not videos.
+    fn audio(self) bool {
+        const host = self.base.host() else { return true }
+        (host.Kinds() & media.KindAudio()) != 0
+    }
+
+    fn capability(self) sinty.AccountsCapability { if self.audio() { .Music } else { .Videos } }
+
+    fn links(self) col.Vec<media.AccountLink> { self.base.links(self.capability()) }
+
+    fn user(self, link media.AccountLink) String {
+        const known = cells.Read<jellyfinState, String>(self.state, fn(state jellyfinState) String capture(link) { storedText(state.users, link.Id) })
+        if known != "" { known } else { link.Endpoint("jellyfin-user-id", "") }
+    }
+
+    fn sessionCall(self, link media.AccountLink, method String, path String, token String) media.WebCall {
+        const agent = self.base.agent()
+        var call = media.NewWebCall(method, jellyfinBase(link) + path, agent)
+        const signed = jellyfinHeader(link, token)
+        call.SetHeader("X-Emby-Authorization", signed)
+        call.SetHeader("Authorization", signed)
+        if token != "" { call.SetHeader("X-Emby-Token", token) }
+        call
+    }
+
+    /// Signs in, unless a session is open already.
+    fn token(self, link media.AccountLink, stop concurrent.Cancellation, failed sinty.Callback<media.MediaProblem>, $done fn(String) void) void {
+        const known = cells.Read<jellyfinState, String>(self.state, fn(state jellyfinState) String capture(link) { storedText(state.tokens, link.Id) })
+        if known != "" {
+            done(known)
+            return
+        }
+        const source = self.Clone()
+        const account = link.Clone()
+        const cancel = stop.Clone()
+        const failure = failed.Clone()
+        const next = sinty.NewCallback<String>($done)
+        link.Credentials(self.capability(), false, fn(answer Result<sinty.AccountsCredentials, media.MediaProblem>) void capture($source, $account, $cancel, $failure, $next) {
+            match answer {
+                Ok(credentials): { source.signIn(account, credentials, cancel, failure, next) }
+                Err(problem): { failure.Call(problem) }
+            }
+        })
+    }
+
+    fn signIn(
+        self,
+        link media.AccountLink,
+        credentials sinty.AccountsCredentials,
+        stop concurrent.Cancellation,
+        failed sinty.Callback<media.MediaProblem>,
+        done sinty.Callback<String>
+    ) void {
+        var body = json.NewMembers()
+        body.SetText("Username", credentials.Username)
+        body.SetText("Pw", credentials.Secret)
+        var call = self.sessionCall(link, "POST", "/Users/AuthenticateByName", "")
+        call.ContentType = "application/json"
+        call.Body = json.MembersText($body, false)
+        const source = self.Clone()
+        const account = link.Clone()
+        const failure = failed.Clone()
+        const next = done.Clone()
+        media.RequestWeb(call, stop, fn(reply Result<media.WebReply, media.MediaProblem>) void capture($source, $account, $failure, $next) {
+            if replyStatus(reply) == 401 {
+                const refused = failure.Clone()
+                account.ReportProblem(source.capability(), fn() void capture($refused) {
+                    refused.Call(media.NewProblem(.AuthFailed, tr("Jellyfin refused the user name or password. Enter it again in Online Accounts.")))
+                })
+                return
+            }
+            const opened = source.Clone()
+            const owner = account.Clone()
+            const refused = failure.Clone()
+            const ready = next.Clone()
+            readReply(reply, "Jellyfin", failure, newReader(fn(&fields json.Members) void capture($opened, $owner, $refused, $ready) {
+                const token = media.WebText(&fields, "AccessToken", "")
+                if token == "" {
+                    refused.Call(media.NewProblem(.Protocol, tr("Jellyfin did not return a session")))
+                    return
+                }
+                var person = media.WebObject(&fields, "User")
+                const user = media.WebText(&person, "Id", "")
+                opened.state.Edit(fn(&state jellyfinState) void capture(owner, token, user) {
+                    state.tokens.Set(owner.Id, text.Copy(token))
+                    if user != "" { state.users.Set(owner.Id, text.Copy(user)) }
+                })
+                ready.Call(token)
+            }))
+        })
+    }
+
+    /// Asks the server for JSON, and signs in again once when the session is over.
+    fn fetch(
+        self,
+        link media.AccountLink,
+        path String,
+        query String,
+        stop concurrent.Cancellation,
+        failed sinty.Callback<media.MediaProblem>,
+        $use fn(&json.Members) void
+    ) void {
+        self.attempt(link, if query != "" { path + "?" + query } else { text.Copy(path) }, true, stop, failed, newReader($use))
+    }
+
+    fn attempt(
+        self,
+        link media.AccountLink,
+        address String,
+        again bool,
+        stop concurrent.Cancellation,
+        failed sinty.Callback<media.MediaProblem>,
+        next reader
+    ) void {
+        const source = self.Clone()
+        const account = link.Clone()
+        const target = text.Copy(address)
+        const cancel = stop.Clone()
+        const failure = failed.Clone()
+        const reading = next.Clone()
+        self.token(link, stop, failed, fn(token String) void capture($source, $account, $target, again, $cancel, $failure, $reading) {
+            const retry = source.Clone()
+            const owner = account.Clone()
+            const same = text.Copy(target)
+            const request = cancel.Clone()
+            const refused = failure.Clone()
+            const after = reading.Clone()
+            media.RequestWeb(
+                source.sessionCall(account, "GET", target, token),
+                cancel,
+                fn(reply Result<media.WebReply, media.MediaProblem>) void capture($retry, $owner, $same, again, $request, $refused, $after) {
+                    if replyStatus(reply) == 401 && again {
+                        retry.state.Edit(fn(&state jellyfinState) void capture(owner) { discard state.tokens.Remove(owner.Id) })
+                        retry.attempt(owner, same, false, request, refused, after)
+                        return
+                    }
+                    readReply(reply, "Jellyfin", refused, after)
+                }
+            )
+        })
+    }
+
+    fn browse(self, request media.PageRequest) void {
+        const all = self.links()
+        if all.Len() == 0 {
+            request.Done.Call(.Ok(accountsPage("Jellyfin", jellyfinReason())))
+            return
+        }
+        if request.Node == "" {
+            if all.Len() == 1 {
+                self.libraries(col.At(all, 0), request)
+                return
+            }
+            var page = media.NewMediaPage("Jellyfin")
+            all.Each(fn(at i32, link media.AccountLink) void capture(&page) {
+                discard at
+                var item = media.NewMediaItem(JellyfinId(), media.NodeOf(link.Id, "server", ""), .Folder, link.Title)
+                item.Subtitle = jellyfinBase(link)
+                page.Add($item)
+            })
+            request.Done.Call(.Ok($page))
+            return
+        }
+        const node = media.ParseNode(request.Node) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+            return
+        }
+        const link = linkOf(all, node.LinkId) else {
+            request.Done.Call(.Err(media.NewProblem(.NeedsAccount, jellyfinReason())))
+            return
+        }
+        if node.Kind == "server" {
+            self.libraries(link, request)
+            return
+        }
+        const source = self.Clone()
+        const answer = request.Done.Clone()
+        const token = text.Copy(request.Token)
+        const cancel = request.Stop.Clone()
+        const kind = text.Copy(node.Kind)
+        const id = text.Copy(node.Id)
+        const account = link.Clone()
+        self.token(link, request.Stop, failing<media.MediaPage>(request.Done), fn(session String) void capture($source, $answer, $token, $cancel, $kind, $id, $account) {
+            discard session
+            source.open(account, kind, id, media.PageOffset(token), cancel, answer)
+        })
+    }
+
+    /// Opens a container of the server.
+    fn open(self, link media.AccountLink, kind String, id String, offset i32, stop concurrent.Cancellation, answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>) void {
+        const user = self.user(link)
+        const items = "/Users/" + user + "/Items"
+        var query = jellyfinQuery(offset, "SortName")
+        if kind != "playlist" && kind != "playlists" && kind != "artist" { query.Set("ParentId", text.Copy(id)) }
+        if kind == "library" {
+            const parts = texts.Cut(id, "|")
+            if parts.After == "music" {
+                var page = media.NewMediaPage(tr("Library"))
+                page.Add(jellyfinFolder(link, "albums", parts.Before, tr("Albums")))
+                page.Add(jellyfinFolder(link, "artists", parts.Before, tr("Artists")))
+                page.Add(jellyfinFolder(link, "songs", parts.Before, tr("Songs")))
+                answer.Call(.Ok($page))
+                return
+            }
+            query.Set("ParentId", text.Copy(parts.Before))
+            self.list(link, items, query, tr("Library"), offset, stop, answer)
+            return
+        }
+        if kind == "albums" {
+            query.Set("IncludeItemTypes", "MusicAlbum")
+            query.Set("Recursive", "true")
+            self.list(link, items, query, tr("Albums"), offset, stop, answer)
+            return
+        }
+        if kind == "songs" {
+            query.Set("IncludeItemTypes", "Audio")
+            query.Set("Recursive", "true")
+            self.list(link, items, query, tr("Songs"), offset, stop, answer)
+            return
+        }
+        if kind == "artists" {
+            query.Set("UserId", text.Copy(user))
+            self.list(link, "/Artists/AlbumArtists", query, tr("Artists"), offset, stop, answer)
+            return
+        }
+        if kind == "artist" {
+            query.Set("SortBy", "ProductionYear,SortName")
+            query.Set("AlbumArtistIds", text.Copy(id))
+            query.Set("IncludeItemTypes", "MusicAlbum")
+            query.Set("Recursive", "true")
+            self.list(link, items, query, tr("Albums"), offset, stop, answer)
+            return
+        }
+        if kind == "album" {
+            query.Set("SortBy", "ParentIndexNumber,IndexNumber,SortName")
+            self.list(link, items, query, "", offset, stop, answer)
+            return
+        }
+        if kind == "playlists" {
+            query.Set("IncludeItemTypes", "Playlist")
+            query.Set("Recursive", "true")
+            if self.audio() { query.Set("MediaTypes", "Audio") }
+            self.list(link, items, query, tr("Playlists"), offset, stop, answer)
+            return
+        }
+        if kind == "playlist" {
+            discard query.Remove("SortBy")
+            discard query.Remove("SortOrder")
+            query.Set("UserId", text.Copy(user))
+            self.list(link, "/Playlists/" + id + "/Items", query, tr("Playlist"), offset, stop, answer)
+            return
+        }
+        if kind == "folder" {
+            self.list(link, items, query, tr("Items"), offset, stop, answer)
+            return
+        }
+        if kind == "series" {
+            query.Set("SortBy", "ParentIndexNumber,IndexNumber,SortName")
+            self.list(link, items, query, tr("Items"), offset, stop, answer)
+            return
+        }
+        if kind == "season" {
+            query.Set("SortBy", "ParentIndexNumber,IndexNumber,SortName")
+            self.list(link, items, query, tr("Items"), offset, stop, answer)
+            return
+        }
+        answer.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+    }
+
+    /// Fetches a page of items; without a title the page takes the name of the album.
+    fn list(
+        self,
+        link media.AccountLink,
+        path String,
+        query col.Map<String>,
+        title String,
+        offset i32,
+        stop concurrent.Cancellation,
+        answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>
+    ) void {
+        const account = link.Clone()
+        const name = text.Copy(title)
+        const waiting = answer.Clone()
+        self.fetch(link, path, media.WebQuery(query), stop, failing<media.MediaPage>(answer), fn(&fields json.Members) void capture($account, $name, offset, $waiting) {
+            var page = jellyfinItems(account, &fields, name, offset)
+            if name == "" { page.Title = albumTitle(page) }
+            waiting.Call(.Ok($page))
+        })
+    }
+
+    fn libraries(self, link media.AccountLink, request media.PageRequest) void {
+        const source = self.Clone()
+        const account = link.Clone()
+        const cancel = request.Stop.Clone()
+        const answer = request.Done.Clone()
+        self.token(link, request.Stop, failing<media.MediaPage>(request.Done), fn(session String) void capture($source, $account, $cancel, $answer) {
+            discard session
+            const owner = account.Clone()
+            const waiting = answer.Clone()
+            const reading = source.Clone()
+            source.fetch(
+                account,
+                "/Users/" + source.user(account) + "/Views",
+                "",
+                cancel,
+                failing<media.MediaPage>(answer),
+                fn(&fields json.Members) void capture($owner, $waiting, $reading) {
+                    var page = media.NewMediaPage(if reading.links().Len() > 1 { text.Copy(owner.Title) } else { "Jellyfin" })
+                    const audio = reading.audio()
+                    discard eachObject(&fields, "Items", fn(&shelf json.Members) void capture(&page, owner, audio) {
+                        const content = media.WebText(&shelf, "CollectionType", "")
+                        if !shownLibrary(content, audio) return
+                        const id = media.WebText(&shelf, "Id", "")
+                        var item = media.NewMediaItem(
+                            JellyfinId(),
+                            media.NodeOf(owner.Id, "library", id + "|" + content),
+                            .Folder,
+                            media.WebText(&shelf, "Name", "")
+                        )
+                        var tags = media.WebObject(&shelf, "ImageTags")
+                        const primary = media.WebText(&tags, "Primary", "")
+                        if primary != "" { item.ImageUrl = jellyfinImage(owner, id, primary) }
+                        page.Add($item)
+                    })
+                    page.Add(jellyfinFolder(owner, "playlists", "", tr("Playlists")))
+                    waiting.Call(.Ok($page))
+                }
+            )
+        })
+    }
+
+    fn search(self, request media.PageRequest) void {
+        self.searchFrom(self.links(), 0, text.Copy(request.Query), media.PageOffset(request.Token), cells.NewCell<media.MediaPage>(media.NewMediaPage(tr("Results"))), request.Stop, request.Done)
+    }
+
+    /// Searches one server after the other and answers with what all of them found.
+    fn searchFrom(
+        self,
+        links col.Vec<media.AccountLink>,
+        at i32,
+        query String,
+        offset i32,
+        found cells.Cell<media.MediaPage>,
+        stop concurrent.Cancellation,
+        answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>
+    ) void {
+        if at >= links.Len() {
+            answer.Call(.Ok(cells.Read<media.MediaPage, media.MediaPage>(found, fn(page media.MediaPage) media.MediaPage { page.Clone() })))
+            return
+        }
+        const link = col.At(links, at)
+        const source = self.Clone()
+        const rest = col.CloneVec(links)
+        const words = text.Copy(query)
+        const kept = found.Clone()
+        const cancel = stop.Clone()
+        const waiting = answer.Clone()
+        const account = link.Clone()
+        self.token(link, stop, failing<media.MediaPage>(answer), fn(session String) void capture($source, $rest, at, $words, offset, $kept, $cancel, $waiting, $account) {
+            discard session
+            var fields = jellyfinQuery(offset, "SortName")
+            fields.Set("searchTerm", text.Copy(words))
+            fields.Set("Recursive", "true")
+            fields.Set("IncludeItemTypes", if source.audio() { "MusicAlbum,MusicArtist,Audio,Playlist" } else { "Movie,Series,Episode,Video" })
+            const going = source.Clone()
+            const others = col.CloneVec(rest)
+            const same = text.Copy(words)
+            const results = kept.Clone()
+            const request = cancel.Clone()
+            const last = waiting.Clone()
+            const owner = account.Clone()
+            source.fetch(
+                account,
+                "/Users/" + source.user(account) + "/Items",
+                media.WebQuery(fields),
+                cancel,
+                failing<media.MediaPage>(waiting),
+                fn(&answered json.Members) void capture($going, $others, at, $same, offset, $results, $request, $last, $owner) {
+                    const part = jellyfinItems(owner, &answered, "", offset)
+                    results.Edit(fn(&page media.MediaPage) void capture(part) {
+                        part.Items.Each(fn(index i32, item media.MediaItem) void capture(&page) {
+                            discard index
+                            page.Add(item.Clone())
+                        })
+                        if part.NextToken != "" { page.NextToken = text.Copy(part.NextToken) }
+                    })
+                    going.searchFrom(others, at + 1, same, offset, results, request, last)
+                }
+            )
+        })
+    }
+
+    fn resolve(self, request media.PlayRequest) void {
+        const node = media.ParseNode(request.Item.Id) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Unknown item"))))
+            return
+        }
+        const link = linkOf(self.links(), node.LinkId) else {
+            request.Done.Call(.Err(media.NewProblem(.NeedsAccount, jellyfinReason())))
+            return
+        }
+        const source = self.Clone()
+        const account = link.Clone()
+        const answer = request.Done.Clone()
+        const path = (if node.Kind == "track" { "/Audio/" } else { "/Videos/" }) + node.Id + "/stream"
+        self.token(link, request.Stop, failing<media.Playback>(request.Done), fn(token String) void capture($source, $account, $answer, $path) {
+            var query = col.NewMap<String>()
+            query.Set("static", "true")
+            query.Set("api_key", text.Copy(token))
+            query.Set("DeviceId", jellyfinDevice(account))
+            var playback = media.StreamPlayback(jellyfinBase(account) + path + "?" + media.WebQuery(query))
+            const agent = source.base.agent()
+            if agent != "" { playback.SetHeader("User-Agent", agent) }
+            answer.Call(.Ok($playback))
+        })
+    }
+
+    /// Tells the server what plays, so it shows there and counts.
+    fn report(self, request media.ListenRequest) void {
+        const node = media.ParseNode(request.Item.Id) else {
+            request.Done.Call(.Ok(true))
+            return
+        }
+        if request.Item.SourceId != JellyfinId() {
+            request.Done.Call(.Ok(true))
+            return
+        }
+        const link = linkOf(self.links(), node.LinkId) else {
+            request.Done.Call(.Ok(true))
+            return
+        }
+        const starting = request.PlayedMs < 0
+        const path = if starting { "/Sessions/Playing" } else { "/Sessions/Playing/Stopped" }
+        const heard = if request.Item.DurationMs > 0 { request.Item.DurationMs } else { request.PlayedMs }
+        const position = if starting { 0 } else { heard }
+        const body = "{\"ItemId\":\"" + node.Id + "\",\"PositionTicks\":" + format.I64(position * 10000) + ",\"CanSeek\":true}"
+        const source = self.Clone()
+        const account = link.Clone()
+        const cancel = request.Stop.Clone()
+        const answer = request.Done.Clone()
+        self.token(link, request.Stop, failing<bool>(request.Done), fn(token String) void capture($source, $account, $cancel, $answer, $path, $body) {
+            var call = source.sessionCall(account, "POST", path, token)
+            call.ContentType = "application/json"
+            call.Body = text.Copy(body)
+            sendChecked(call, "Jellyfin", cancel, answer)
+        })
+    }
+}
+
+/// Sends a request whose answer says only whether it was taken.
+fn sendChecked(call media.WebCall, what String, stop concurrent.Cancellation, answer sinty.Callback<Result<bool, media.MediaProblem>>) void {
+    const name = text.Copy(what)
+    const waiting = answer.Clone()
+    media.RequestWeb(call, stop, fn(reply Result<media.WebReply, media.MediaProblem>) void capture($name, $waiting) {
+        match reply {
+            Ok(taken): { waiting.Call(media.CheckReply(taken, name)) }
+            Err(problem): { waiting.Call(.Err(problem.Clone())) }
+        }
+    })
+}
+
+fn replyStatus(reply Result<media.WebReply, media.MediaProblem>) i32 {
+    match reply {
+        Ok(answer): answer.Status
+        Err(_): 0
+    }
+}
+
+fn storedText(values col.Map<String>, key String) String {
+    var found = ""
+    discard values.Visit(key, fn(value String) void capture(&found) { found = text.Copy(value) })
+    found
+}
+
+fn jellyfinReason() String { tr("Add your Jellyfin server in Online Accounts.") }
+
+fn jellyfinBase(link media.AccountLink) String { media.TrimSlash(link.Endpoint("jellyfin", link.Server)) }
+
+fn jellyfinDevice(link media.AccountLink) String {
+    link.Endpoint("jellyfin-device", texts.Slice(gio.ComputeChecksumForString(.Sha256, link.Id), 0, 16))
+}
+
+fn jellyfinHeader(link media.AccountLink, token String) String {
+    const header = "MediaBrowser Client=\"Singularity\", Device=\"Singularity\", DeviceId=\"" + jellyfinDevice(link) + "\", Version=\"1.0\""
+    if token == "" { header } else { header + ", Token=\"" + token + "\"" }
+}
+
+fn jellyfinImage(link media.AccountLink, id String, tag String) String {
+    const url = jellyfinBase(link) + "/Items/" + id + "/Images/Primary?fillHeight=400&quality=90"
+    if tag == "" { url } else { url + "&tag=" + tag }
+}
+
+fn shownLibrary(content String, audio bool) bool {
+    if audio return content == "music"
+    content == "movies" || content == "tvshows" || content == "homevideos" || content == "musicvideos"
+}
+
+fn jellyfinQuery(offset i32, sort String) col.Map<String> {
+    var query = col.NewMap<String>()
+    query.Set("StartIndex", format.I32(offset))
+    query.Set("Limit", format.I32(jellyfinPage()))
+    query.Set("SortBy", text.Copy(sort))
+    query.Set("SortOrder", "Ascending")
+    query.Set("Fields", "PrimaryImageAspectRatio,ChildCount,AlbumArtist,RunTimeTicks,ProductionYear")
+    query.Set("EnableImageTypes", "Primary")
+    query
+}
+
+/// The icon of a folder that a server does not name itself.
+fn folderIcon(kind String) String {
+    if kind == "albums" return "singularity-music-album"
+    if kind == "artists" return "singularity-music-artist"
+    if kind == "songs" return "singularity-music-songs"
+    if kind == "playlists" return "singularity-music-playlist"
+    if kind == "starred" return "singularity-music-liked"
+    if kind == "recent" return "singularity-music-recent"
+    if kind == "server" return "network-server"
+    ""
+}
+
+fn jellyfinFolder(link media.AccountLink, kind String, id String, title String) media.MediaItem {
+    var item = media.NewMediaItem(JellyfinId(), media.NodeOf(link.Id, kind, id), .Folder, title)
+    const icon = folderIcon(kind)
+    if icon != "" { item.SetExtra("icon", icon) }
+    item
+}
+
+/// What an item of the server is here, and the name of its node.
+struct jellyfinKind {
+    kind media.ItemKind
+    node String
+}
+
+fn kindOfJellyfin(name String) jellyfinKind {
+    if name == "MusicAlbum" return jellyfinKind { kind = .Album node = "album" }
+    if name == "MusicArtist" return jellyfinKind { kind = .Artist node = "artist" }
+    if name == "Playlist" return jellyfinKind { kind = .Playlist node = "playlist" }
+    if name == "Audio" return jellyfinKind { kind = .Track node = "track" }
+    if name == "Movie" return jellyfinKind { kind = .Video node = "video" }
+    if name == "Episode" return jellyfinKind { kind = .Episode node = "video" }
+    if name == "Video" return jellyfinKind { kind = .Video node = "video" }
+    if name == "MusicVideo" return jellyfinKind { kind = .Video node = "video" }
+    if name == "Series" return jellyfinKind { kind = .Channel node = "series" }
+    if name == "Season" return jellyfinKind { kind = .Folder node = "season" }
+    jellyfinKind { kind = .Folder node = "folder" }
+}
+
+fn jellyfinItem(link media.AccountLink, &fields json.Members) media.MediaItem {
+    const type = kindOfJellyfin(media.WebText(&fields, "Type", ""))
+    const id = media.WebText(&fields, "Id", "")
+    var item = media.NewMediaItem(JellyfinId(), media.NodeOf(link.Id, type.node, id), type.kind, media.WebText(&fields, "Name", ""))
+    item.Artist = firstText(&fields, "Artists")
+    const albumArtist = media.WebText(&fields, "AlbumArtist", "")
+    if item.Artist == "" { item.Artist = text.Copy(albumArtist) }
+    item.Album = media.WebText(&fields, "Album", "")
+    item.TrackNumber = smallNumber(&fields, "IndexNumber", 0)
+    item.Year = smallNumber(&fields, "ProductionYear", 0)
+    item.DurationMs = media.WebNumber(&fields, "RunTimeTicks", 0) / 10000
+    var tags = media.WebObject(&fields, "ImageTags")
+    const primary = media.WebText(&tags, "Primary", "")
+    const album = media.WebText(&fields, "AlbumId", "")
+    const albumTag = media.WebText(&fields, "AlbumPrimaryImageTag", "")
+    if primary != "" { item.ImageUrl = jellyfinImage(link, id, primary) }
+    if primary == "" && album != "" && albumTag != "" { item.ImageUrl = jellyfinImage(link, album, albumTag) }
+    match type.kind {
+        Album: { item.Subtitle = artistAndYear(albumArtist, item.Year) }
+        Track: { item.Subtitle = text.Copy(item.Artist) }
+        Episode: { item.Subtitle = media.WebText(&fields, "SeriesName", "") }
+        Artist: {}
+        Video: {}
+        _: {
+            const count = smallNumber(&fields, "ChildCount", -1)
+            if count >= 0 { item.Subtitle = i18n.Fill1(trN("%d item", "%d items", count), format.I32(count)) }
+        }
+    }
+    item.Attribution = "Jellyfin"
+    item.ExternalUrl = jellyfinBase(link) + "/web/#/details?id=" + id
+    item.ExternalLabel = tr("Open in Jellyfin")
+    item
+}
+
+fn jellyfinItems(link media.AccountLink, &fields json.Members, title String, offset i32) media.MediaPage {
+    var page = media.NewMediaPage(title)
+    discard eachObject(&fields, "Items", fn(&entry json.Members) void capture(&page, link) { page.Add(jellyfinItem(link, &entry)) })
+    page.Total = smallNumber(&fields, "TotalRecordCount", page.Items.Len())
+    page.NextToken = media.NextPageToken(offset, page.Items.Len(), page.Total)
+    page
+}
+
+fn albumTitle(page media.MediaPage) String {
+    if page.Items.Len() == 0 return tr("Album")
+    const first = col.At(page.Items, 0)
+    const result = if first.Album != "" { text.Copy(first.Album) } else { tr("Album") }
+    result
+}
+
+fn NewJellyfinSource() JellyfinSource {
+    const features = media.FeatureBrowse() | media.FeatureSearch() | media.FeaturePlay() | media.FeatureScrobble()
+    const source = JellyfinSource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = JellyfinId() Title = "Jellyfin" IconName = "network-server-symbolic" Kinds = media.KindAudio() | media.KindVideo()
+            Features = features AccountCapability = "music"
+        })
+        base = newAccountBase("jellyfin")
+        state = cells.NewCell<jellyfinState>(jellyfinState {
+            tokens = col.NewMap<String>() users = col.NewMap<String>()
+        })
+    }
+    const starting = source.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) { starting.start(host) })
+    const stopping = source.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.base.stop() })
+    const asked = source.Clone()
+    source.Source.SetTrouble(fn() String capture($asked) { if asked.links().Len() > 0 { "" } else { jellyfinReason() } })
+    const browsing = source.Clone()
+    source.Source.SetBrowse(fn(request media.PageRequest) void capture($browsing) { browsing.browse(request) })
+    const searching = source.Clone()
+    source.Source.SetSearch(fn(request media.PageRequest) void capture($searching) { searching.search(request) })
+    const resolving = source.Clone()
+    source.Source.SetResolve(fn(request media.PlayRequest) void capture($resolving) { resolving.resolve(request) })
+    const enabled = source.Clone()
+    const listening = source.Clone()
+    source.Source.SetScrobbler(
+        fn() bool capture($enabled) { enabled.links().Len() > 0 },
+        fn(request media.ListenRequest) void capture($listening) { listening.report(request) }
+    )
+    source
+}

@@ -1,0 +1,164 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sinty.mediasources as media
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.format
+import std.json as tree
+import std.shared as shared
+import std.text
+import texts
+
+/// What goes on with the members of a JSON answer.
+struct reader implements col.Cloner<reader> {
+    run shared.Shared<fn(&json.Members) void>
+
+    fn Clone(self) reader { reader { run = self.run.Clone() } }
+
+    fn Call(self, &fields json.Members) void {
+        self.run.With(fn(use fn(&json.Members) void) void capture(&fields) { use(&fields) })
+    }
+}
+
+fn newReader($use fn(&json.Members) void) reader { reader { run = shared.New<fn(&json.Members) void>($use) } }
+
+/// Answers with a problem whoever waits for something else.
+fn failing<T>(answer sinty.Callback<Result<T, media.MediaProblem>>) sinty.Callback<media.MediaProblem> {
+    const waiting = answer.Clone()
+    sinty.NewCallback<media.MediaProblem>(fn(problem media.MediaProblem) void capture($waiting) { waiting.Call(.Err(problem.Clone())) })
+}
+
+/// Checks an answer and reads its members, or tells what is wrong with it.
+fn readReply(reply Result<media.WebReply, media.MediaProblem>, what String, failed sinty.Callback<media.MediaProblem>, next reader) void {
+    match reply {
+        Ok(answer): {
+            match media.CheckReply(answer, what) {
+                Ok(_): { readMembers(answer, failed, next) }
+                Err(problem): { failed.Call(problem) }
+            }
+        }
+        Err(problem): { failed.Call(problem) }
+    }
+}
+
+/// Reads the members of an answer; a list becomes the member Items.
+fn readMembers(answer media.WebReply, failed sinty.Callback<media.MediaProblem>, next reader) void {
+    const value = answer.Json() else problem {
+        failed.Call(problem)
+        return
+    }
+    var fields = membersOf($value)
+    next.Call(&fields)
+}
+
+fn membersOf($value tree.Value) json.Members {
+    match value {
+        Array(list): {
+            var wrapped = json.NewMembers()
+            wrapped.Set("Items", .Array($list))
+            wrapped
+        }
+        _: media.MembersOfValue($value)
+    }
+}
+
+/// Fetches JSON and reads its members.
+fn fetchMembers(
+    call media.WebCall,
+    what String,
+    stop concurrent.Cancellation,
+    failed sinty.Callback<media.MediaProblem>,
+    $use fn(&json.Members) void
+) void {
+    const name = text.Copy(what)
+    const failure = failed.Clone()
+    const next = newReader($use)
+    media.RequestWeb(call, stop, fn(reply Result<media.WebReply, media.MediaProblem>) void capture($name, $failure, $next) {
+        readReply(reply, name, failure, next)
+    })
+}
+
+/// Goes through the objects of a list.
+fn eachObject(&fields json.Members, key String, use fn(&json.Members) void) i32 {
+    var list = media.WebObjects(&fields, key)
+    var at = 0
+    while at < list.Len() {
+        list.Edit(at, fn(&entry json.Members) void capture(use) { use(&entry) })
+        at += 1
+    }
+    at
+}
+
+/// Reads the first text of a list.
+fn firstText(&fields json.Members, key String) String {
+    const value = fields.Take(key) else { return "" }
+    match value {
+        Array(list): {
+            var entries = list
+            const first = entries.PopFront() else { return "" }
+            const found = json.TextOf(first) else { return "" }
+            found
+        }
+        _: ""
+    }
+}
+
+/// Reads a member as a whole number that fits a count.
+fn smallNumber(&fields json.Members, key String, fallback i32) i32 {
+    const value = i32.From(media.WebNumber(&fields, key, i64.From(fallback))) else { fallback }
+    value
+}
+
+/// A page with nothing in it but where to add an account.
+fn accountsPage(title String, reason String) media.MediaPage {
+    var page = media.NewMediaPage(title)
+    page.Notice = text.Copy(reason)
+    page.ActionLabel = tr("Online Accounts")
+    page.ActionUri = "settings:accounts"
+    page
+}
+
+/// Finds the link an id belongs to.
+fn linkOf(links col.Vec<media.AccountLink>, id String) Option<media.AccountLink> {
+    var found Option<media.AccountLink> = .None
+    links.Each(fn(at i32, link media.AccountLink) void capture(&found, id) {
+        discard at
+        if found.IsNone() && text.Equal(link.Id, id) { found = .Some(link.Clone()) }
+    })
+    found
+}
+
+/// Spells an artist and a year, or the one that is known.
+fn artistAndYear(artist String, year i32) String {
+    if year <= 0 return text.Copy(artist)
+    if artist == "" return format.I32(year)
+    artist + ", " + format.I32(year)
+}
+
+/// Reads the members of a JSON text, or none when it is not an object.
+fn parseMembers(content String) Option<json.Members> {
+    const value = tree.Parse(content) else { return .None }
+    match value {
+        Object(object): .Some(json.MembersOf($object))
+        _: .None
+    }
+}
+
+/// Reads a text file, or gives nothing when it is missing.
+fn readText(path String) Option<String> {
+    const data = gio.FileGetContents(path) else { return .None }
+    .Some(texts.Lossy(data))
+}
+
+/// Writes a text file whose loss does no harm.
+fn writeText(path String, content String) void { discard gio.FileSetContents(path, bytes.FromText(content)) }
+
+/// Reads the address of a service that the environment may replace.
+fn serviceAddress(variable String, fallback String) String {
+    const given = gio.GetenvValue(variable) else { "" }
+    if given != "" { given } else { text.Copy(fallback) }
+}

@@ -1,0 +1,208 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.json as json
+import sinty.mediasources as media
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+fn LrclibId() String { "lrclib" }
+
+struct lyricsState {
+    host Option<media.MediaHost>
+    address String
+    blockedUntil i64
+}
+
+/// Finds the words of songs on LRCLIB.
+struct LrclibSource implements col.Cloner<LrclibSource> {
+    Source media.MediaSource
+    state cells.Cell<lyricsState>
+
+    fn Clone(self) LrclibSource { LrclibSource { Source = self.Source.Clone() state = self.state.Clone() } }
+
+    /// Asks another server.
+    fn SetAddress(self, address String) void { self.state.Edit(fn(&state lyricsState) void capture(address) { state.address = text.Copy(address) }) }
+
+    fn host(self) Option<media.MediaHost> {
+        cells.Read<lyricsState, Option<media.MediaHost>>(self.state, fn(state lyricsState) Option<media.MediaHost> {
+            cells.Kept<media.MediaHost>(state.host)
+        })
+    }
+
+    /// The file that keeps the answer for a song, or an empty text without an app.
+    fn cacheFile(self, item media.MediaItem) String {
+        const host = self.host() else { return "" }
+        const key = gio.Utf8Casefold(item.Artist) + "\n" + gio.Utf8Casefold(item.Title) + "\n" + gio.Utf8Casefold(item.Album) + "\n" +
+            format.I64(item.DurationMs / 1000)
+        gio.BuildFilename(host.CacheFolder(LrclibId()), gio.ComputeChecksumForString(.Md5, key) + ".json")
+    }
+
+    fn call(self, path String, query col.Map<String>) media.WebCall {
+        const address = cells.Read<lyricsState, String>(self.state, fn(state lyricsState) String { text.Copy(state.address) })
+        const agent = hostAgent(self.host())
+        var request = media.NewWebCall("GET", address + path + "?" + media.WebQuery(query), agent)
+        if agent != "" { request.SetHeader("Lrclib-Client", agent) }
+        request
+    }
+
+    fn lyrics(self, request media.LyricsRequest) void {
+        if request.Item.Title == "" || request.Item.Artist == "" {
+            request.Done.Call(.Ok(.None))
+            return
+        }
+        const cached = self.cacheFile(request.Item)
+        if cached != "" && gio.FileTest(cached, gio.FileTestExists()) {
+            const content = cells.OrEmpty(readText(cached))
+            if texts.Trim(content) == "{}" {
+                request.Done.Call(.Ok(.None))
+                return
+            }
+            if parseMembers(content).IsSome() {
+                request.Done.Call(.Ok(readLyrics(content)))
+                return
+            }
+        }
+        if gio.GetRealTime() < cells.Read<lyricsState, i64>(self.state, fn(state lyricsState) i64 { state.blockedUntil }) {
+            request.Done.Call(.Ok(.None))
+            return
+        }
+        var query = pairs("artist_name", request.Item.Artist, "track_name", request.Item.Title)
+        if request.Item.Album != "" { query.Set("album_name", text.Copy(request.Item.Album)) }
+        if request.Item.DurationMs > 0 { query.Set("duration", format.I64(request.Item.DurationMs / 1000)) }
+        const source = self.Clone()
+        const item = request.Item.Clone()
+        const cancel = request.Stop.Clone()
+        const answer = request.Done.Clone()
+        media.RequestWeb(self.call("/api/get", query), request.Stop, fn(reply Result<media.WebReply, media.MediaProblem>) void capture($source, $item, $cancel, $answer, $cached) {
+            match reply {
+                Ok(found): { source.receive(item, found, cached, cancel, answer) }
+                Err(problem): { answer.Call(.Err(problem.Clone())) }
+            }
+        })
+    }
+
+    fn receive(
+        self,
+        item media.MediaItem,
+        reply media.WebReply,
+        cached String,
+        stop concurrent.Cancellation,
+        answer sinty.Callback<Result<Option<media.Lyrics>, media.MediaProblem>>
+    ) void {
+        if reply.Status == 200 {
+            match reply.Json() {
+                Ok(_): { keepLyrics(cached, reply.Body, answer) }
+                Err(problem): { answer.Call(.Err($problem)) }
+            }
+            return
+        }
+        if reply.Status == 404 {
+            const song = item.Clone()
+            const path = text.Copy(cached)
+            const waiting = answer.Clone()
+            const query = pairs("artist_name", item.Artist, "track_name", item.Title)
+            media.RequestWeb(self.call("/api/search", query), stop, fn(found Result<media.WebReply, media.MediaProblem>) void capture($song, $path, $waiting) {
+                match found {
+                    Ok(answered): { keepLyrics(path, if answered.Status == 200 { closestSong(song, answered) } else { "" }, waiting) }
+                    Err(problem): { waiting.Call(.Err(problem.Clone())) }
+                }
+            })
+            return
+        }
+        if reply.Status == 429 {
+            const wait = if reply.RetryAfter > 30 { reply.RetryAfter } else { 30 }
+            const until = gio.GetRealTime() + i64.From(wait) * 1000000
+            self.state.Edit(fn(&state lyricsState) void capture(until) { state.blockedUntil = until })
+        }
+        match media.CheckReply(reply, "LRCLIB") {
+            Ok(_): { keepLyrics(cached, "", answer) }
+            Err(problem): { answer.Call(.Err($problem)) }
+        }
+    }
+}
+
+fn hostAgent(host Option<media.MediaHost>) String {
+    match host {
+        Some(found): found.UserAgent()
+        None: ""
+    }
+}
+
+/// Keeps the answer for a song and gives its words.
+fn keepLyrics(path String, found String, answer sinty.Callback<Result<Option<media.Lyrics>, media.MediaProblem>>) void {
+    if path != "" { writeText(path, if found != "" { text.Copy(found) } else { "{}" }) }
+    answer.Call(.Ok(if found != "" { readLyrics(found) } else { .None }))
+}
+
+/// Picks among the songs found the one as long as this, better with timed lyrics.
+fn closestSong(item media.MediaItem, reply media.WebReply) String {
+    const value = reply.Json() else { return "" }
+    var songs = media.ObjectsOf($value)
+    var chosen = ""
+    var timed = false
+    var at = 0
+    while at < songs.Len() && !timed {
+        songs.Edit(at, fn(&song json.Members) void capture(item, &chosen, &timed) {
+            const length = media.WebNumber(&song, "duration", 0)
+            const words = media.WebText(&song, "syncedLyrics", "")
+            const wanted = item.DurationMs / 1000
+            const apart = if length > wanted { length - wanted } else { wanted - length }
+            if item.DurationMs > 0 && length > 0 && apart > 3 return
+            var kept = json.NewMembers()
+            kept.SetBool("instrumental", media.WebFlag(&song, "instrumental", false))
+            kept.SetText("syncedLyrics", words)
+            kept.SetText("plainLyrics", media.WebText(&song, "plainLyrics", ""))
+            chosen = json.MembersText($kept, false)
+            timed = words != ""
+        })
+        at += 1
+    }
+    chosen
+}
+
+fn readLyrics(content String) Option<media.Lyrics> {
+    const parsed = parseMembers(content) else { return .None }
+    var fields = parsed
+    if media.WebFlag(&fields, "instrumental", false) {
+        var silent = media.NewLyrics()
+        silent.Instrumental = true
+        silent.Attribution = "LRCLIB"
+        return .Some($silent)
+    }
+    const synced = media.WebText(&fields, "syncedLyrics", "")
+    const plain = media.WebText(&fields, "plainLyrics", "")
+    if texts.Trim(synced) == "" && texts.Trim(plain) == "" return .None
+    var lyrics = if texts.Trim(synced) != "" { media.ParseLrc(synced) } else { media.LyricsFromPlain(plain) }
+    lyrics.Attribution = "LRCLIB"
+    .Some($lyrics)
+}
+
+fn NewLrclibSource() LrclibSource {
+    const source = LrclibSource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = LrclibId() Title = "LRCLIB" IconName = "format-justify-left-symbolic" Kinds = media.KindAudio()
+            Features = media.FeatureMetadata() | media.FeatureLyrics() AccountCapability = ""
+        })
+        state = cells.NewCell<lyricsState>(lyricsState {
+            host = .None address = serviceAddress("SINGULARITY_LRCLIB_URL", "https://lrclib.net") blockedUntil = 0
+        })
+    }
+    const starting = source.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) {
+        starting.state.Edit(fn(&state lyricsState) void capture(host) { state.host = .Some(host.Clone()) })
+    })
+    const stopping = source.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.state.Edit(fn(&state lyricsState) void { state.host = .None }) })
+    const asked = source.Clone()
+    source.Source.SetMetadata(
+        fn(request media.LyricsRequest) void capture($asked) { asked.lyrics(request) },
+        fn(request media.EnrichRequest) void { request.Done.Call(.Ok(.None)) }
+    )
+    source
+}
