@@ -62,7 +62,8 @@ fn membersOf($value tree.Value) json.Members {
             wrapped.Set("Items", .Array($list))
             wrapped
         }
-        _: media.MembersOfValue($value)
+        Object(found): json.MembersOf($found)
+        _: json.NewMembers()
     }
 }
 
@@ -161,4 +162,11 @@ fn writeText(path String, content String) void { discard gio.FileSetContents(pat
 fn serviceAddress(variable String, fallback String) String {
     const given = gio.GetenvValue(variable) else { "" }
     if given != "" { given } else { text.Copy(fallback) }
+}
+
+/// Copies the parameters of a request.
+fn copiedQuery(source col.Map<String>) col.Map<String> {
+    var result = col.NewMap<String>()
+    source.Each(fn(key String, value String) void capture(&result) { result.Set(key, text.Copy(value)) })
+    result
 }

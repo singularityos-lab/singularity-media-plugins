@@ -100,7 +100,7 @@ struct SubsonicSource implements col.Cloner<SubsonicSource> {
         const source = self.Clone()
         const account = link.Clone()
         const name = text.Copy(method)
-        const query = col.CloneMap(parameters)
+        const query = copiedQuery(parameters)
         const cancel = stop.Clone()
         const failure = failed.Clone()
         const next = newReader($use)

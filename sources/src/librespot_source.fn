@@ -122,7 +122,7 @@ struct LibrespotProcess implements cells.Handle<LibrespotProcess> {
     }
 
     fn Start(self) void {
-        const busy = self.state.Edit(fn(&state playerState) bool {
+        const busy = cells.Change<playerState, bool>(self.state, fn(&state playerState) bool {
             state.wanted = true
             state.process.IsSome()
         })
@@ -145,7 +145,7 @@ struct LibrespotProcess implements cells.Handle<LibrespotProcess> {
             self.scheduleRestart()
             return
         }
-        const turn = self.state.Edit(fn(&state playerState) i32 capture(process) {
+        const turn = cells.Change<playerState, i32>(self.state, fn(&state playerState) i32 capture(process) {
             state.process = .Some(process.Clone())
             state.starts += 1
             state.turn += 1
@@ -179,7 +179,7 @@ struct LibrespotProcess implements cells.Handle<LibrespotProcess> {
 
     fn scheduleRestart(self) void {
         const now = gio.GetMonotonicTime()
-        const again = self.state.Edit(fn(&state playerState) bool capture(now) {
+        const again = cells.Change<playerState, bool>(self.state, fn(&state playerState) bool capture(now) {
             while state.restarts.Size() > 0 && now - state.restarts.At(0) >= restartWindow() { discard state.restarts.RemoveAt(0) }
             if state.restarts.Size() >= LibrespotMaxRestarts() return false
             state.restarts.Add(now)
@@ -196,7 +196,7 @@ struct LibrespotProcess implements cells.Handle<LibrespotProcess> {
         const player = self.Clone()
         const delay = cells.Read<playerState, u32>(self.state, fn(state playerState) u32 { state.restartDelay })
         const id = sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture($player) {
-            const wanted = player.state.Edit(fn(&state playerState) bool {
+            const wanted = cells.Change<playerState, bool>(player.state, fn(&state playerState) bool {
                 state.restartTimer = 0
                 state.wanted
             })
@@ -267,14 +267,14 @@ struct LibrespotProcess implements cells.Handle<LibrespotProcess> {
 
     /// Asks for the sign-in a little later, unless the program goes on by itself.
     fn offerSignIn(self, url String) void {
-        const older = self.state.Edit(fn(&state playerState) u32 capture(url) {
+        const older = cells.Change<playerState, u32>(self.state, fn(&state playerState) u32 capture(url) {
             state.pendingUrl = text.Copy(url)
             state.pendingTimer
         })
         if older != 0 { discard sit.RemoveSource(older) }
         const player = self.Clone()
         const id = sit.AddTimeout(sit.PriorityDefault(), 1500, fn() bool capture($player) {
-            const asked = player.state.Edit(fn(&state playerState) String {
+            const asked = cells.Change<playerState, String>(player.state, fn(&state playerState) String {
                 const pending = replace state.pendingUrl with ""
                 state.pendingTimer = 0
                 const fresh = pending != "" && state.process.IsSome() && pending != state.shownUrl
@@ -289,12 +289,12 @@ struct LibrespotProcess implements cells.Handle<LibrespotProcess> {
     }
 
     fn Stop(self) void {
-        const timer = self.state.Edit(fn(&state playerState) u32 {
+        const timer = cells.Change<playerState, u32>(self.state, fn(&state playerState) u32 {
             state.wanted = false
             replace state.restartTimer with 0
         })
         if timer != 0 { discard sit.RemoveSource(timer) }
-        const running = self.state.Edit(fn(&state playerState) Option<sinty.CommandProcess> {
+        const running = cells.Change<playerState, Option<sinty.CommandProcess>>(self.state, fn(&state playerState) Option<sinty.CommandProcess> {
             state.running = false
             state.signedIn = false
             replace state.process with .None

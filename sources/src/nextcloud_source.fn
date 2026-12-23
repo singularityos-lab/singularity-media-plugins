@@ -321,7 +321,12 @@ fn readListing(
         return
     }
     match media.CheckReply(reply, "Nextcloud") {
-        Ok(_): { next.Call(davEntries(reply.Body)) }
+        Ok(_): {
+            match davEntries(reply.Body) {
+                Ok(entries): { next.Call(entries) }
+                Err(problem): { failed.Call(problem) }
+            }
+        }
         Err(problem): { failed.Call(problem) }
     }
 }
@@ -361,7 +366,7 @@ fn davItems(link media.AccountLink, folder String, entries col.Vec<davEntry>, vi
     const shape media.ItemKind = if videos { .Video } else { .Track }
     const place = decoded(media.TrimSlash(folder))
     eachDavChild(link, folder, entries, fn(entry davEntry, name String) void capture(&folders, &songs, link, folder, place, source, shape, videos) {
-        const path = folder + escapedName(name)
+        const path = text.Copy(folder) + escapedName(name)
         if entry.folder {
             folders.Push(media.NewMediaItem(source, media.NodeOf(link.Id, "dir", path + "/"), .Folder, name))
             return

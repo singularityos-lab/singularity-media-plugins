@@ -14,8 +14,10 @@ var waiting bool = false
 
 fn never() concurrent.Cancellation { concurrent.NewCancellationSource().Token() }
 
+fn setWaiting(on bool) void { waiting.Edit(fn(&kept bool) void capture(on) { kept = on }) }
+
 fn untilAnswered() void {
-    while waiting { discard sit.Iterate(true) }
+    while waiting.With(fn(kept bool) bool { kept }) { discard sit.Iterate(true) }
 }
 
 fn problemCode(kind media.MediaProblemKind) i32 {
@@ -29,6 +31,7 @@ fn problemCode(kind media.MediaProblemKind) i32 {
         Unsupported: 6
         Protocol: 7
         Cancelled: 19
+        Other: 20
     }
 }
 
@@ -49,7 +52,7 @@ fn showProblem(problem media.MediaProblem) void {
 fn orDash(value String) String { if value == "" { "-" } else { text.Copy(value) } }
 
 fn showPlayback(source media.MediaSource, item media.MediaItem, referer bool) void {
-    waiting = true
+    setWaiting(true)
     source.Resolve(item, never(), fn(result Result<media.Playback, media.MediaProblem>) void capture(referer) {
         match result {
             Ok(playback): {
@@ -59,35 +62,37 @@ fn showPlayback(source media.MediaSource, item media.MediaItem, referer bool) vo
             }
             Err(problem): { showProblem(problem) }
         }
-        waiting = false
+        setWaiting(false)
     })
     untilAnswered()
 }
 
+struct inbox { page Option<media.MediaPage> }
+
 @threadlocal
-var received Option<media.MediaPage> = .None
+var received inbox = inbox { page = .None }
 
 fn keep(result Result<media.MediaPage, media.MediaProblem>) void {
     match result {
-        Ok(page): { received = .Some(page.Clone()) }
+        Ok(page): { received.Edit(fn(&kept inbox) void capture(page) { kept.page = .Some(page.Clone()) }) }
         Err(problem): { showProblem(problem) }
     }
-    waiting = false
+    setWaiting(false)
 }
 
 fn takeReceived() Option<media.MediaPage> {
     untilAnswered()
-    replace received with .None
+    received.Edit(fn(&kept inbox) Option<media.MediaPage> { replace kept.page with .None })
 }
 
 fn browse(source media.MediaSource, node String) Option<media.MediaPage> {
-    waiting = true
+    setWaiting(true)
     source.Browse(node, "", never(), keep)
     takeReceived()
 }
 
 fn search(source media.MediaSource, words String) Option<media.MediaPage> {
-    waiting = true
+    setWaiting(true)
     source.Search(words, media.KindVideo(), "", never(), keep)
     takeReceived()
 }

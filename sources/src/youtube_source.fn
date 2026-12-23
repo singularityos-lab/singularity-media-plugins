@@ -49,7 +49,7 @@ struct youTubeCall {
 
     fn Clone(self) youTubeCall {
         youTubeCall {
-            caller = self.caller.Clone() method = text.Copy(self.method) query = col.CloneMap(self.query) cost = self.cost life = self.life
+            caller = self.caller.Clone() method = text.Copy(self.method) query = copiedQuery(self.query) cost = self.cost life = self.life
             stop = self.stop.Clone() failed = self.failed.Clone() next = self.next.Clone()
         }
     }
@@ -100,10 +100,7 @@ struct YouTubeSource implements col.Cloner<YouTubeSource> {
         const chosen = texts.Trim(self.value("api-key"))
         if chosen != "" return chosen
         const paths = cells.Read<youTubeState, texts.List>(self.state, fn(state youTubeState) texts.List {
-            match state.configs {
-                Some(given): sliceOf(given, 0, given.Len())
-                None: YouTubeConfigPaths()
-            }
+            configsOr(state.configs)
         })
         var at = 0
         while at < paths.Len() {
@@ -122,7 +119,7 @@ struct YouTubeSource implements col.Cloner<YouTubeSource> {
         const base = if chosen != "" {
             chosen
         } else {
-            cells.Peek<media.AccountLink, String>(caller.link, usual, fn(link media.AccountLink) String { link.Endpoint("youtube", "https://www.googleapis.com/youtube/v3/") })
+            cells.Peek<media.AccountLink, String>(caller.link, $usual, fn(link media.AccountLink) String { link.Endpoint("youtube", "https://www.googleapis.com/youtube/v3/") })
         }
         if text.EndsWith(base, "/") { base } else { base + "/" }
     }
@@ -170,7 +167,7 @@ struct YouTubeSource implements col.Cloner<YouTubeSource> {
         $use fn(&json.Members) void
     ) void {
         const call = youTubeCall {
-            caller = caller.Clone() method = text.Copy(method) query = col.CloneMap(query) cost = cost life = life stop = stop.Clone()
+            caller = caller.Clone() method = text.Copy(method) query = copiedQuery(query) cost = cost life = life stop = stop.Clone()
             failed = failed.Clone() next = newReader($use)
         }
         const hit = self.cached(call.key(), life)
@@ -181,7 +178,7 @@ struct YouTubeSource implements col.Cloner<YouTubeSource> {
             }
             None: {}
         }
-        match caller.link {
+        match cells.Kept<media.AccountLink>(caller.link) {
             Some(link): { self.askWithAccount(link, call) }
             None: {
                 const key = self.ApiKey()
@@ -189,8 +186,8 @@ struct YouTubeSource implements col.Cloner<YouTubeSource> {
                     call.failed.Call(media.NewProblem(.NotConfigured, youTubeReason()))
                     return
                 }
-                var keyed = col.CloneMap(call.query)
-                keyed.Set("key", key)
+                var keyed = copiedQuery(call.query)
+                keyed.Set("key", $key)
                 self.send(call, media.WebQuery(keyed), "")
             }
         }
@@ -208,7 +205,7 @@ struct YouTubeSource implements col.Cloner<YouTubeSource> {
                     }
                     source.send(sent, media.WebQuery(sent.query), header)
                 }
-                Err(problem): { sent.failed.Call(problem) }
+                Err(problem): { sent.failed.Call(signInProblem(problem)) }
             }
         })
     }
@@ -247,7 +244,7 @@ struct YouTubeSource implements col.Cloner<YouTubeSource> {
             _: false
         }
         if signIn && reply.Status == 401 {
-            match call.caller.link {
+            match cells.Kept<media.AccountLink>(call.caller.link) {
                 Some(link): {
                     const failed = call.failed.Clone()
                     link.ReportProblem(.Videos, fn() void capture($failed, $problem) { failed.Call(problem) })
@@ -265,7 +262,7 @@ struct YouTubeSource implements col.Cloner<YouTubeSource> {
         page.Items.Each(fn(at i32, item media.MediaItem) void capture(&ids) {
             discard at
             const id = item.Extra("video-id")
-            if id != "" && item.DurationMs <= 0 { ids.Append(id) }
+            if id != "" && item.DurationMs <= 0 { ids.Append($id) }
         })
         const waiting = sinty.NewCallback<media.MediaPage>($done)
         if ids.Len() == 0 {
@@ -412,7 +409,7 @@ struct YouTubeSource implements col.Cloner<YouTubeSource> {
             request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
             return
         }
-        const link = if node.LinkId == "key" { .None } else { linkOf(self.links(), node.LinkId) }
+        const link Option<media.AccountLink> = if node.LinkId == "key" { .None } else { linkOf(self.links(), node.LinkId) }
         if link.IsNone() && node.LinkId != "key" {
             request.Done.Call(.Err(media.NewProblem(.NeedsAccount, youTubeReason())))
             return
@@ -453,7 +450,7 @@ struct YouTubeSource implements col.Cloner<YouTubeSource> {
             discard at
             const sections = ["subscriptions", "playlists", "liked"]
             const titles = [tr("Subscriptions"), tr("Your Playlists"), tr("Liked Videos")]
-            var place u64 = 0
+            var place usize = 0
             while place < 3 {
                 const label = if several { link.Title + ", " + titles[place] } else { text.Copy(titles[place]) }
                 var item = media.NewMediaItem(YouTubeId(), media.NodeOf(link.Id, sections[place], ""), .Folder, label)
@@ -737,7 +734,10 @@ fn YouTubeConfigPaths() texts.List {
     var paths = texts.NewList()
     paths.Append(gio.BuildFilename(gio.XdgUserConfigDir(), "singularity/accounts/oauth-clients.json"))
     paths.Append("/etc/singularity/oauth-clients.json")
-    gio.XdgSystemDataDirs().Visit(fn(folder String) void capture(&paths) { paths.Append(gio.BuildFilename(folder, "singularity/oauth-clients.json")) })
+    gio.XdgSystemDataDirs().Each(fn(at i32, folder String) void capture(&paths) {
+        discard at
+        paths.Append(gio.BuildFilename(folder, "singularity/oauth-clients.json"))
+    })
     paths.Append("/opt/local/share/singularity/oauth-clients.json")
     paths
 }
@@ -787,7 +787,7 @@ fn ReadYouTubeError(status i32, content String) YouTubeError {
     var problem = media.WebObject(&fields, "error")
     error.Message = media.WebText(&problem, "message", "")
     const named = media.WebText(&problem, "status", "")
-    if named != "" { error.Reasons.Append(named) }
+    if named != "" { error.Reasons.Append($named) }
     addReasons(&error, &problem, "errors")
     addReasons(&error, &problem, "details")
     error
@@ -796,7 +796,7 @@ fn ReadYouTubeError(status i32, content String) YouTubeError {
 fn addReasons(&error YouTubeError, &problem json.Members, key String) void {
     discard eachObject(&problem, key, fn(&entry json.Members) void capture(&error) {
         const reason = media.WebText(&entry, "reason", "")
-        if reason != "" && !error.Reasons.Contains(reason) { error.Reasons.Append(reason) }
+        if reason != "" && !error.Reasons.Contains(reason) { error.Reasons.Append($reason) }
     })
 }
 
@@ -839,7 +839,7 @@ fn YouTubeProblem(error YouTubeError, account bool) media.MediaProblem {
 fn youTubeThumbnail(&snippet json.Members) String {
     var sizes = media.WebObject(&snippet, "thumbnails")
     const names = ["high", "medium", "standard", "default"]
-    var at u64 = 0
+    var at usize = 0
     while at < 4 {
         var size = media.WebObject(&sizes, names[at])
         const address = media.WebText(&size, "url", "")
@@ -860,7 +860,7 @@ fn ParseIsoDuration(value String) i64 {
         const letter = texts.ByteAt(value, at)
         at += 1
         if letter >= 48 && letter <= 57 {
-            number = number * 10 + (i64.From(letter) - 48)
+            number = number * 10 + digitValue(letter)
             continue
         }
         if letter == 84 { clock = true }
@@ -870,7 +870,13 @@ fn ParseIsoDuration(value String) i64 {
     total * 1000
 }
 
-fn isoSeconds(letter u8, clock bool) i64 {
+/// Gives the number a decimal digit stands for.
+fn digitValue(letter u64) i64 {
+    const code = i64.From(letter) else { return 0 }
+    code - 48
+}
+
+fn isoSeconds(letter u64, clock bool) i64 {
     if letter == 68 return 86400
     if letter == 72 return 3600
     if letter == 77 return if clock { 60 } else { 2592000 }
@@ -995,7 +1001,7 @@ fn ParseYouTubeAddress(address String) Option<YouTubeAddress> {
 
 fn videoInPath(path String) String {
     const prefixes = ["/shorts/", "/embed/", "/live/", "/v/"]
-    var at u64 = 0
+    var at usize = 0
     while at < 4 {
         if text.StartsWith(path, prefixes[at]) return texts.Slice(path, text.ByteLen(prefixes[at]), text.ByteLen(path))
         at += 1
@@ -1012,7 +1018,7 @@ fn momentOf(value String) i64 {
         const letter = texts.ByteAt(value, at)
         at += 1
         if letter >= 48 && letter <= 57 {
-            number = number * 10 + (i64.From(letter) - 48)
+            number = number * 10 + digitValue(letter)
             continue
         }
         if letter == 104 { total += number * 3600 }
@@ -1083,4 +1089,19 @@ fn NewYouTubeSource() YouTubeSource {
     const resolving = source.Clone()
     source.Source.SetResolve(fn(request media.PlayRequest) void capture($resolving) { resolving.resolve(request) })
     source
+}
+
+fn configsOr(given Option<texts.List>) texts.List {
+    match given {
+        Some(paths): sliceOf(paths, 0, paths.Len())
+        None: YouTubeConfigPaths()
+    }
+}
+
+/// Asks for a new sign-in when the accounts of the desktop give no credentials.
+fn signInProblem(problem media.MediaProblem) media.MediaProblem {
+    match problem.Kind {
+        Other: media.NewProblem(.NeedsAccount, i18n.Fill1(tr("Sign in to Google again in Online Accounts to use YouTube (%s)"), problem.Message))
+        _: problem.Clone()
+    }
 }

@@ -6,6 +6,7 @@ import sinty.json as json
 import sinty.mediasources as media
 import sinty.webview as webview
 import sit
+import std.shared as shared
 import std.text
 import texts
 
@@ -28,7 +29,7 @@ struct webState {
 /// A player of a service that runs in a web page of the app.
 struct WebPlayer {
     host Option<media.MediaHost>
-    builder cells.Cell<pageBuilder>
+    builder shared.Shared<fn(media.MediaItem, i64) String>
     state cells.Cell<webState>
 
     fn Clone(self) WebPlayer {
@@ -124,7 +125,7 @@ struct WebPlayer {
             state.volume = level
         })
         if event == "ready" {
-            const waiting = self.state.Edit(fn(&state webState) texts.List {
+            const waiting = cells.Change<webState, texts.List>(self.state, fn(&state webState) texts.List {
                 state.ready = true
                 replace state.pending with texts.NewList()
             })
@@ -173,7 +174,7 @@ struct WebPlayer {
     /// Runs a script in the page, or keeps it until the page is ready.
     fn run(self, script String) void {
         const surface = self.surface() else { return }
-        const ready = self.state.Edit(fn(&state webState) bool capture(script) {
+        const ready = cells.Change<webState, bool>(self.state, fn(&state webState) bool capture(script) {
             if !state.ready { state.pending.Append(text.Copy(script)) }
             state.ready
         })
@@ -191,7 +192,8 @@ struct WebPlayer {
         })
         self.setState(.Buffering)
         const surface = self.surface() else { return }
-        const page = cells.Read<pageBuilder, String>(self.builder, fn(builder pageBuilder) String capture(item, startMs) { builder.make(item, startMs) })
+        var page = ""
+        self.builder.With(fn(make fn(media.MediaItem, i64) String) void capture(&page, item, startMs) { page = make(item, startMs) })
         surface.LoadHtml(page, .Some(cells.Read<webState, String>(self.state, fn(state webState) String { text.Copy(state.baseUri) })))
     }
 
@@ -243,8 +245,6 @@ struct WebPlayer {
     }
 }
 
-struct pageBuilder { make fn(media.MediaItem, i64) String }
-
 /// Takes a member that is a number.
 fn realMember(&fields json.Members, key String) Option<f64> {
     const value = fields.Take(key) else { return .None }
@@ -259,7 +259,7 @@ fn realMember(&fields json.Members, key String) Option<f64> {
 fn NewWebPlayer(host Option<media.MediaHost>, baseUri String, minWidth i32, minHeight i32, $builder fn(media.MediaItem, i64) String) media.EmbeddedPlayer {
     const web = WebPlayer {
         host = cells.Kept<media.MediaHost>(host)
-        builder = cells.NewCell<pageBuilder>(pageBuilder { make = $builder })
+        builder = shared.New<fn(media.MediaItem, i64) String>($builder)
         state = cells.NewCell<webState>(webState {
             surface = .None minWidth = minWidth minHeight = minHeight baseUri = text.Copy(baseUri) state = .Stopped position = 0 duration = 0
             volume = 1.0 ready = false pending = texts.NewList() lastError = "" visibility = -1 player = .None

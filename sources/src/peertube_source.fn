@@ -252,7 +252,7 @@ fn peerTubeTitle(kind String, channel String) String {
 fn addPeerTubeSections(&page media.MediaPage, instance String, prefix bool) void {
     const name = hostName(instance)
     const sections = ["trending", "recent", "local"]
-    var at u64 = 0
+    var at usize = 0
     while at < 3 {
         const title = peerTubeTitle(sections[at], "")
         const label = if prefix { name + ", " + title } else { title }
@@ -295,7 +295,10 @@ fn peerTubeVideo(instance String, &video json.Members) media.MediaItem {
     const url = media.WebText(&video, "url", "")
     var origin = text.Copy(instance)
     if url != "" {
-        origin = originOf(url)
+        match gio.ParseUri(url) {
+            Ok(_): { origin = originOf(url) }
+            Err(_): {}
+        }
     } else {
         if home != "" && home != hostName(instance) { origin = "https://" + home }
     }
@@ -371,7 +374,7 @@ fn ParsePeerTubeAddress(address String) Option<PeerTubeAddress> {
     if text.StartsWith(parts.Path, "/w/p/") return .None
     const prefixes = ["/w/", "/videos/watch/", "/videos/embed/"]
     var id = ""
-    var at u64 = 0
+    var at usize = 0
     while at < 3 && id == "" {
         if text.StartsWith(parts.Path, prefixes[at]) { id = texts.Slice(parts.Path, text.ByteLen(prefixes[at]), text.ByteLen(parts.Path)) }
         at += 1

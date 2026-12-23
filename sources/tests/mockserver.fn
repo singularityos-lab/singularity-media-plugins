@@ -300,6 +300,7 @@ fn refusal() String {
         Unsupported: "unsupported"
         Protocol: "protocol"
         Cancelled: "cancelled"
+        Other: "other"
     }
 }
 

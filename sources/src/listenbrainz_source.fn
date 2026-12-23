@@ -110,9 +110,8 @@ struct ListenBrainzSource implements col.Cloner<ListenBrainzSource> {
             match reply {
                 Ok(taken): {
                     if taken.Status == 429 { source.block(taken) }
-                    const outcome = media.CheckReply(taken, "ListenBrainz")
                     if taken.Status != 401 {
-                        waiting.Call($outcome)
+                        waiting.Call(media.CheckReply(taken, "ListenBrainz"))
                         return
                     }
                     const refused = waiting.Clone()

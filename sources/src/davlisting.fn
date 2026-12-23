@@ -1,8 +1,8 @@
 package singularity.mediaplugins
 
+import sinty.accountweb as web
 import sinty.collections as col
 import sinty.mediasources as media
-import sinty.xmldoc as xml
 import sit.gio as gio
 import std.format
 import std.text
@@ -16,8 +16,6 @@ struct davEntry implements col.Cloner<davEntry> {
 
     fn Clone(self) davEntry { davEntry { href = text.Copy(self.href) folder = self.folder contentType = text.Copy(self.contentType) } }
 }
-
-fn davSpace() String { "DAV:" }
 
 /// What a listing asks for.
 fn davQuestion() String {
@@ -35,8 +33,6 @@ fn davCall(url String, authorization String, agent String) media.WebCall {
     call
 }
 
-fn isDav(node xml.Node, name String) bool { node.IsElementNamed(name) && text.Equal(orEmpty(node.NsHref()), davSpace()) }
-
 fn orEmpty(value Option<String>) String {
     match value {
         Some(found): text.Copy(found)
@@ -45,63 +41,16 @@ fn orEmpty(value Option<String>) String {
 }
 
 /// Reads the answer to a listing.
-fn davEntries(content String) col.Vec<davEntry> {
+fn davEntries(content String) Result<col.Vec<davEntry>, media.MediaProblem> {
+    const answer = web.MultistatusParse(content) else problem { return .Err(media.NewProblem(.Protocol, problem.Message)) }
     var entries = col.NewVec<davEntry>()
-    const document = xml.Read(content, xml.NoNet() | xml.NoError() | xml.NoWarning()) else { return entries }
-    var node = document.Root().Children()
-    while !node.IsNull() {
-        if isDav(node, "response") { entries.Push(davEntryOf(node)) }
-        node = node.Next()
-    }
-    entries
-}
-
-fn davEntryOf(response xml.Node) davEntry {
-    var entry = davEntry { href = "" folder = false contentType = "" }
-    var node = response.Children()
-    while !node.IsNull() {
-        if isDav(node, "href") { entry.href = texts.Trim(node.Content()) }
-        if isDav(node, "propstat") && propertiesFound(node) { readProperties(node, &entry) }
-        node = node.Next()
-    }
-    entry
-}
-
-/// Tells whether the server has the properties of a group.
-fn propertiesFound(group xml.Node) bool {
-    var node = group.Children()
-    while !node.IsNull() {
-        if isDav(node, "status") {
-            const words = texts.Split(texts.Trim(node.Content()), 32)
-            return words.Len() < 2 || text.StartsWith(words.At(1), "2")
-        }
-        node = node.Next()
-    }
-    true
-}
-
-fn readProperties(group xml.Node, &entry davEntry) void {
-    var node = group.Children()
-    while !node.IsNull() {
-        if isDav(node, "prop") {
-            var property = node.Children()
-            while !property.IsNull() {
-                if isDav(property, "resourcetype") { entry.folder = holdsCollection(property) }
-                if isDav(property, "getcontenttype") { entry.contentType = texts.Trim(property.Content()) }
-                property = property.Next()
-            }
-        }
-        node = node.Next()
-    }
-}
-
-fn holdsCollection(kind xml.Node) bool {
-    var node = kind.Children()
-    while !node.IsNull() {
-        if isDav(node, "collection") return true
-        node = node.Next()
-    }
-    false
+    answer.Responses().Each(fn(at i32, response web.DavResponse) void capture(&entries) {
+        discard at
+        entries.Push(davEntry {
+            href = response.Href() folder = response.IsType(web.NsDav(), "collection") contentType = response.Text(web.NsDav(), "getcontenttype")
+        })
+    })
+    .Ok($entries)
 }
 
 /// The scheme, host and port of an address.

@@ -475,7 +475,7 @@ struct JellyfinSource implements col.Cloner<JellyfinSource> {
         const starting = request.PlayedMs < 0
         const path = if starting { "/Sessions/Playing" } else { "/Sessions/Playing/Stopped" }
         const heard = if request.Item.DurationMs > 0 { request.Item.DurationMs } else { request.PlayedMs }
-        const position = if starting { 0 } else { heard }
+        const position i64 = if starting { 0 } else { heard }
         const body = "{\"ItemId\":\"" + node.Id + "\",\"PositionTicks\":" + format.I64(position * 10000) + ",\"CanSeek\":true}"
         const source = self.Clone()
         const account = link.Clone()

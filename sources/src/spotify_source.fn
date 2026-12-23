@@ -227,7 +227,7 @@ struct SpotifyConnect implements col.Cloner<SpotifyConnect> {
 
     /// Reads what plays now, unless it is being read already.
     fn Refresh(self, $done fn() void) void {
-        const busy = self.state.Edit(fn(&state connectState) bool { replace state.reading with true })
+        const busy = cells.Change<connectState, bool>(self.state, fn(&state connectState) bool { replace state.reading with true })
         if busy {
             done()
             return
@@ -352,10 +352,7 @@ struct SpotifyConnect implements col.Cloner<SpotifyConnect> {
 
     fn playItem(self, play media.RemotePlay, answer sinty.Callback<Result<col.Vec<media.RemoteDevice>, media.MediaProblem>>) void {
         const uri = SpotifyUri(play.Item)
-        const place = match play.Context {
-            Some(found): SpotifyUri(found)
-            None: ""
-        }
+        const place = cells.Peek<media.MediaItem, String>(play.Context, "", fn(found media.MediaItem) String { SpotifyUri(found) })
         const whole = text.StartsWith(place, "spotify:playlist:") || text.StartsWith(place, "spotify:album:")
         const body = if whole {
             "{\"context_uri\":\"" + place + "\",\"offset\":{\"uri\":\"" + uri + "\"}}"
@@ -393,9 +390,10 @@ struct SpotifyConnect implements col.Cloner<SpotifyConnect> {
         })
     }
 
-    fn perform(self, request media.RemoteRequest) void {
-        const answer = request.Done.Clone()
-        match request.Command {
+    fn perform(self, request media.RemoteRequest) void { self.obey(request.Command, request.Done) }
+
+    fn obey(self, command media.RemoteCommand, answer sinty.Callback<Result<col.Vec<media.RemoteDevice>, media.MediaProblem>>) void {
+        match command {
             Devices: {
                 const waiting = answer.Clone()
                 self.devices(failing<col.Vec<media.RemoteDevice>>(answer), fn(list col.Vec<media.RemoteDevice>) void capture($waiting) {

@@ -179,14 +179,13 @@ fn didlEntryOf(node xml.Node) didlEntry {
     }
     var field = node.Children()
     while !field.IsNull() {
-        if field.IsElement() { entry = withField(entry, field) }
+        if field.IsElement() { addField(&entry, field) }
         field = field.Next()
     }
     entry
 }
 
-fn withField($entry didlEntry, field xml.Node) didlEntry {
-    var filled = entry
+fn addField(&filled didlEntry, field xml.Node) void {
     const name = field.Name()
     const value = nodeText(field)
     if name == "title" { filled.title = text.Copy(value) }
@@ -203,7 +202,6 @@ fn withField($entry didlEntry, field xml.Node) didlEntry {
             None: {}
         }
     }
-    filled
 }
 
 fn envelope(name String, fields String, start i32) String {
@@ -286,7 +284,8 @@ fn searchNetwork(seconds i64) String {
         Err(_): { return "" }
     }
     socket = .Some($back)
-    const deadline = net.DeadlineAfter(time.Seconds(seconds + 1)) else { return "" }
+    const limit = u64.From(seconds + 1) else { return "" }
+    const deadline = net.DeadlineAfter(time.Seconds(limit)) else { return "" }
     var found = texts.NewList()
     while true {
         const listener = replace socket with .None else { break }
@@ -361,7 +360,7 @@ struct DlnaSource implements col.Cloner<DlnaSource> {
     /// Finds the servers of the network, then goes on; a search that runs already is shared.
     fn Discover(self, $done fn() void) void {
         var pending Option<fn() void> = .Some($done)
-        const first = self.state.Edit(fn(&state dlnaState) bool capture(&pending) {
+        const first = cells.Change<dlnaState, bool>(self.state, fn(&state dlnaState) bool capture(&pending) {
             const next = replace pending with .None else { return false }
             discard state.waiting.Add($next)
             const idle = !state.discovering
@@ -400,7 +399,7 @@ struct DlnaSource implements col.Cloner<DlnaSource> {
             Ok(answer): {
                 if answer.Status != 200 return false
                 const server = ParseDescription(answer.Body, location) else { return false }
-                self.state.Edit(fn(&state dlnaState) bool capture(server) {
+                cells.Change<dlnaState, bool>(self.state, fn(&state dlnaState) bool capture(server) {
                     const known = state.servers.Has(server.Id)
                     state.servers.Set(server.Id, server.Clone())
                     !known
@@ -415,7 +414,7 @@ struct DlnaSource implements col.Cloner<DlnaSource> {
 
     fn endDiscovery(self, fresh bool) void {
         const now = gio.GetMonotonicTime()
-        const waiting = self.state.Edit(fn(&state dlnaState) sinty.HandlerBatch capture(now) {
+        const waiting = cells.Change<dlnaState, sinty.HandlerBatch>(self.state, fn(&state dlnaState) sinty.HandlerBatch capture(now) {
             state.lastDiscovery = now
             state.discovering = false
             const batch = state.waiting.Take()

@@ -11,6 +11,7 @@ foreign c singularity-media-native 0.1.0 path native abi c/v1
 dependency linux ^0.2.15 registry foundation
 dependency reals ^0.1.5 registry foundation
 dependency sinty 0.1.62 path ../../libsinty-own/repo/sinty
+dependency sinty.accountweb 0.1.0 path ../../libsinty-own/repo/accountweb
 dependency sinty.cells 0.1.0 path ../../libsinty-own/repo/cells
 dependency sinty.collections ^0.1.2 registry foundation
 dependency sinty.i18n 0.1.6 path ../../libsinty-own/repo/i18n
