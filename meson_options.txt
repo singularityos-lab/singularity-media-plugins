@@ -2,3 +2,7 @@ option('embed', type: 'feature', value: 'auto', description: 'Embedded web playe
 option('librespot', type: 'feature', value: 'auto', description: 'Build the librespot player that plays Spotify inside Music (needs cargo)')
 option('iride', type: 'feature', value: 'disabled',
   description: 'Compile the Iride icon next to its SVG')
+option('legacy_vala', type: 'boolean', value: false,
+  description: 'Build the legacy Vala implementation for comparison')
+option('foundation_plugins', type: 'string', value: '',
+  description: 'Install the plugins built in this folder')

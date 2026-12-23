@@ -1,0 +1,180 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.collections as col
+import sinty.mediasources as media
+import std.text
+import texts
+
+fn smallMoment(value String) i64 {
+    const number = sinty.TryParseInt64(value) else { return 0 }
+    number
+}
+
+fn spotifyTrackText() String {
+    "{\"id\":\"t1\",\"uri\":\"spotify:track:t1\",\"name\":\"Low Tide\",\"duration_ms\":200000,\"artists\":[{\"name\":\"Northfield Quartet\"}],\"album\":{\"name\":\"Glass Harbor\",\"images\":[{\"url\":\"https://i.example/a.jpg\"}]},\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/t1\"}}"
+}
+
+fn withTrack(content String) mockReply { jsonReply(texts.Replace(content, "@TRACK@", spotifyTrackText())) }
+
+fn spotifyPlayerReply(request mockRequest) mockReply {
+    if request.Path == "/v1/me/player/devices" {
+        return jsonReply("{\"devices\":[{\"id\":\"dev1\",\"name\":\"Kitchen\",\"type\":\"Speaker\",\"is_active\":false,\"volume_percent\":40},{\"id\":\"dev2\",\"name\":\"Phone\",\"type\":\"Smartphone\",\"is_active\":true,\"volume_percent\":70}]}")
+    }
+    if request.Path == "/v1/me/player/queue" {
+        if request.Method == "POST" {
+            expect(request.Asked("uri") == "spotify:track:t1")
+            return emptyReply(204)
+        }
+        return withTrack("{\"currently_playing\":@TRACK@,\"queue\":[@TRACK@,{\"type\":\"episode\",\"name\":\"Pod\"}]}")
+    }
+    if request.Path == "/v1/me/player/play" {
+        if request.Flag("premium") == "no" {
+            return jsonStatus(403, "{\"error\":{\"status\":403,\"message\":\"Player command failed: Premium required\",\"reason\":\"PREMIUM_REQUIRED\"}}")
+        }
+        request.Keep("playing", "true")
+        request.Keep("last-play", request.Body)
+        return emptyReply(204)
+    }
+    if request.Path == "/v1/me/player/pause" {
+        request.Keep("playing", "false")
+        return emptyReply(204)
+    }
+    if request.Method == "PUT" {
+        request.Keep("last-play", request.Body)
+        return emptyReply(204)
+    }
+    const active = if request.Flag("playing") == "true" { "true" } else { "false" }
+    withTrack("{\"is_playing\":" + active + ",\"progress_ms\":12000,\"item\":@TRACK@,\"device\":{\"id\":\"dev2\",\"name\":\"Phone\",\"type\":\"Smartphone\",\"is_active\":true,\"volume_percent\":70}}")
+}
+
+fn spotifyReply(request mockRequest) mockReply {
+    if text.StartsWith(request.Path, "/v1/me/player") return spotifyPlayerReply(request)
+    if request.Path == "/v1/me/tracks" {
+        if !request.Bearer("at") return emptyReply(401)
+        expect(request.Asked("limit") == "20")
+        const offset = request.Asked("offset")
+        const count = if offset == "" || offset == "0" { 20 } else { 5 }
+        var listed = ""
+        var at = 0
+        while at < count {
+            if at > 0 { listed += "," }
+            listed += "{\"track\":@TRACK@}"
+            at += 1
+        }
+        return withTrack("{\"items\":[" + listed + "],\"total\":25}")
+    }
+    if request.Path == "/v1/me/following" {
+        expect(request.Asked("type") == "artist")
+        if request.Asked("after") == "" {
+            return jsonReply("{\"artists\":{\"items\":[{\"id\":\"ar1\",\"name\":\"Northfield Quartet\",\"images\":[]}],\"total\":2,\"cursors\":{\"after\":\"ar1\"}}}")
+        }
+        return jsonReply("{\"artists\":{\"items\":[{\"id\":\"ar2\",\"name\":\"The Lattice\",\"images\":[]}],\"total\":2,\"cursors\":{\"after\":null}}}")
+    }
+    if request.Path == "/v1/artists/ar1/albums" {
+        return jsonReply("{\"items\":[{\"id\":\"al1\",\"name\":\"Glass Harbor\",\"artists\":[{\"name\":\"Northfield Quartet\"}],\"images\":[]}],\"total\":1}")
+    }
+    if request.Path == "/v1/me/playlists" {
+        return jsonReply("{\"items\":[{\"id\":\"pl1\",\"name\":\"Morning\",\"owner\":{\"display_name\":\"alice\"},\"images\":[{\"url\":\"https://i.example/p.jpg\"}],\"external_urls\":{\"spotify\":\"https://open.spotify.com/playlist/pl1\"}}],\"total\":1}")
+    }
+    if request.Path == "/v1/playlists/pl1/items" {
+        return withTrack("{\"items\":[{\"item\":@TRACK@},{\"item\":{\"type\":\"episode\",\"name\":\"Pod\"}}],\"total\":2}")
+    }
+    if request.Path != "/v1/search" return emptyReply(404)
+    if request.Flag("limited") == "yes" {
+        request.Keep("limited", "no")
+        return mockReply { Status = 429 Type = "text/plain" Body = "" RetryAfter = 1 }
+    }
+    expect(request.Asked("limit") == "10")
+    withTrack("{\"tracks\":{\"items\":[@TRACK@],\"total\":30},\"albums\":{\"items\":[{\"id\":\"al1\",\"name\":\"Glass Harbor\",\"artists\":[{\"name\":\"Northfield Quartet\"}],\"release_date\":\"2021-01-01\",\"images\":[]}]},\"playlists\":{\"items\":[null]}}")
+}
+
+@threadlocal
+var stateChanges i32 = 0
+
+fn isPlaying(player media.RemotePlayer) bool { media.SamePlaybackState(player.State().State, .Playing) }
+
+test "spotify shows the library of an account" {
+    const server = startMock("spotify", spotifyReply)
+    const source = NewSpotifySource()
+    source.Source.Start(testHost("spotify", media.KindAudio()))
+    source.SetLinks(noLinks())
+    expect(!source.Source.IsAvailable() && source.Source.Has(media.FeatureIsolated()))
+    var link = testLink("sp", "spotify", "", "alice", "at")
+    link.Mechanism = "oauth2"
+    link.SetEndpoint("spotify-api", server.Base + "/v1/")
+    source.SetLinks(oneLink(link))
+    const root = browse(source.Source, "", "")
+    expect(root.Items.Len() == 5)
+    const artists = browse(source.Source, itemAt(root, 3).Id, "")
+    expect(artists.Items.Len() == 1 && artists.NextToken == "ar1" && kindIs(itemAt(artists, 0), "artist"))
+    const others = browse(source.Source, itemAt(root, 3).Id, artists.NextToken)
+    expect(others.Items.Len() == 1 && others.NextToken == "")
+    const albums = browse(source.Source, itemAt(artists, 0).Id, "")
+    expect(albums.Items.Len() == 1 && kindIs(itemAt(albums, 0), "album"))
+    expect(browse(source.Source, itemAt(root, 4).Id, "").Items.Len() == 2)
+    const liked = browse(source.Source, itemAt(root, 0).Id, "")
+    expect(liked.Items.Len() == 20 && liked.NextToken == "20")
+    const track = itemAt(liked, 0)
+    expect(track.Attribution == "Spotify" && track.ExternalUrl == "https://open.spotify.com/track/t1" && track.ImageUrl == "https://i.example/a.jpg")
+    const more = browse(source.Source, itemAt(root, 0).Id, liked.NextToken)
+    expect(more.Items.Len() == 5 && more.NextToken == "")
+    const lists = browse(source.Source, itemAt(root, 1).Id, "")
+    expect(lists.Items.Len() == 1 && kindIs(itemAt(lists, 0), "playlist"))
+    expect(browse(source.Source, itemAt(lists, 0).Id, "").Items.Len() == 1)
+    const found = searching(source.Source, "low", "")
+    expect(found.Items.Len() == 2 && found.NextToken == "10")
+    const playback = playing(source.Source, track)
+    expect(isRemote(playback))
+    controlSpotify(server, source, link, playback, track, itemAt(lists, 0))
+    server.Set("limited", "yes")
+    discard searching(source.Source, "again", "")
+    expect(refusal() == "limited" && holds(refusalText(), "1"))
+    discard searching(source.Source, "again", "")
+    expect(refusal() == "limited")
+    server.Stop()
+}
+
+fn controlSpotify(
+    server mockServer,
+    source SpotifySource,
+    link media.AccountLink,
+    playback media.Playback,
+    track media.MediaItem,
+    list media.MediaItem
+) void {
+    const player = playback.RemotePlayer else { panic("no remote player") }
+    discard player.OnStateChanged(fn() void { stateChanges.Edit(fn(&count i32) void { count += 1 }) })
+    const devices = commanded(player, .Devices)
+    expect(devices.Len() == 2 && col.At(devices, 1).Active && col.At(devices, 0).Kind == "speaker")
+    discard commanded(player, .PlayItem(media.RemotePlay { Item = track.Clone() Context = .Some(list.Clone()) }))
+    expect(refusal() == "")
+    const sent = server.Flag("last-play")
+    expect(holds(sent, "\"context_uri\":\"spotify:playlist:pl1\"") && holds(sent, "\"uri\":\"spotify:track:t1\""))
+    expect(server.Saw("PUT /v1/me/player/play?device_id=dev2"))
+    expect(isPlaying(player))
+    clearAnswer()
+    source.Source.Enqueue(track, fn(result Result<media.Playback, media.MediaProblem>) void {
+        match result {
+            Ok(_): { answer.Edit(fn(&kept gathered) void { kept.done = true }) }
+            Err(problem): { refusedWith(problem) }
+        }
+    })
+    waitAnswer()
+    expect(server.Saw("POST /v1/me/player/queue"))
+    discard commanded(player, .Pause)
+    expect(media.SamePlaybackState(player.State().State, .Paused) && server.Flag("playing") == "false")
+    clearAnswer()
+    source.Connect(link).Refresh(fn() void { answer.Edit(fn(&kept gathered) void { kept.done = true }) })
+    waitAnswer()
+    const state = player.State()
+    const device = state.Device else { panic("no device") }
+    const current = state.Current else { panic("nothing plays") }
+    expect(state.PositionMs == 12000 && device.Name == "Phone" && current.Title == "Low Tide")
+    discard commanded(player, .Transfer(media.RemoteTransfer { DeviceId = "dev1" Play = true }))
+    expect(holds(server.Flag("last-play"), "\"device_ids\":[\"dev1\"]"))
+    expect(stateChanges.With(fn(count i32) i32 { count + 0 }) >= 3)
+    server.Set("premium", "no")
+    discard commanded(player, .Resume)
+    expect(refusal() == "unsupported" && holds(refusalText(), "Premium"))
+}

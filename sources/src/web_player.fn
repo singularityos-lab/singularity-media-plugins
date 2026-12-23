@@ -1,0 +1,320 @@
+package singularity.mediaplugins
+
+import reals
+import sinty.cells as cells
+import sinty.json as json
+import sinty.mediasources as media
+import sinty.webview as webview
+import sit
+import std.text
+import texts
+
+struct webState {
+    surface Option<webview.WebView>
+    minWidth i32
+    minHeight i32
+    baseUri String
+    state media.PlaybackState
+    position i64
+    duration i64
+    volume f64
+    ready bool
+    pending texts.List
+    lastError String
+    visibility i32
+    player Option<media.EmbeddedPlayer>
+}
+
+/// A player of a service that runs in a web page of the app.
+struct WebPlayer {
+    host Option<media.MediaHost>
+    builder cells.Cell<pageBuilder>
+    state cells.Cell<webState>
+
+    fn Clone(self) WebPlayer {
+        WebPlayer { host = cells.Kept<media.MediaHost>(self.host) builder = self.builder.Clone() state = self.state.Clone() }
+    }
+
+    fn LastError(self) String { cells.Read<webState, String>(self.state, fn(state webState) String { text.Copy(state.lastError) }) }
+
+    fn surface(self) Option<webview.WebView> {
+        cells.Read<webState, Option<webview.WebView>>(self.state, fn(state webState) Option<webview.WebView> {
+            cells.Peek<webview.WebView, Option<webview.WebView>>(state.surface, .None, fn(surface webview.WebView) Option<webview.WebView> { .Some(surface) })
+        })
+    }
+
+    /// The page as a widget, made when it is first asked for.
+    fn widget(self) Option<sit.WidgetRef> {
+        if self.surface().IsNone() { self.build() }
+        const surface = self.surface() else { return .None }
+        .Some(surface.AsWidget())
+    }
+
+    fn build(self) void {
+        const options = webview.NewWebViewOptions()
+        var chosen = options
+        chosen.Content = webview.NewWebContent()
+        chosen.Autoplay = .Allow
+        const reading = self.Clone()
+        discard chosen.Content.OnMessage("videos", "", fn(message webview.WebMessage) void capture($reading) { reading.receive(message.Value.Text) })
+        const surface = webview.NewWebViewWith(chosen)
+        const settings = surface.Settings()
+        settings.SetFlag("enable-media", true)
+        settings.SetFlag("media-playback-requires-user-gesture", false)
+        settings.SetFlag("enable-developer-extras", false)
+        discard settings.SetFeature("MediaSession", false)
+        if self.host.IsSome() { settings.SetUserAgent("Singularity", "1.0") }
+        const sizes = cells.Read<webState, [2]i32>(self.state, fn(state webState) [2]i32 { [state.minWidth, state.minHeight] })
+        const widget = surface.AsWidget()
+        widget.SetHexpand(true)
+        widget.SetVexpand(true)
+        widget.SetSizeRequest(sizes[0], sizes[1])
+        widget.AddCssClass("sx-embedded-player")
+        const opening = self.Clone()
+        discard surface.OnCreate(fn(navigation webview.WebNavigation) u64 capture($opening) {
+            opening.openExternal(navigation.Uri)
+            0
+        })
+        const ending = self.Clone()
+        discard surface.OnTerminated(fn(reason webview.WebTermination) void capture($ending) {
+            discard reason
+            ending.state.Edit(fn(&state webState) void { state.ready = false })
+            ending.setState(.Stopped)
+            ending.fail(tr("The player stopped unexpectedly"))
+        })
+        self.state.Edit(fn(&state webState) void capture(surface) { state.surface = .Some(surface) })
+    }
+
+    fn openExternal(self, uri String) void {
+        if uri == "" return
+        cells.Look<media.MediaHost>(self.host, fn(host media.MediaHost) void capture(uri) { host.OpenExternal(uri) })
+    }
+
+    fn player(self) Option<media.EmbeddedPlayer> {
+        cells.Read<webState, Option<media.EmbeddedPlayer>>(self.state, fn(state webState) Option<media.EmbeddedPlayer> {
+            cells.Kept<media.EmbeddedPlayer>(state.player)
+        })
+    }
+
+    fn changed(self) void { cells.Look<media.EmbeddedPlayer>(self.player(), fn(player media.EmbeddedPlayer) void { player.StateChanged() }) }
+
+    fn fail(self, message String) void {
+        cells.Look<media.EmbeddedPlayer>(self.player(), fn(player media.EmbeddedPlayer) void capture(message) { player.Failed(message) })
+    }
+
+    fn setState(self, playing media.PlaybackState) void {
+        self.state.Edit(fn(&state webState) void capture(playing) { state.state = playing })
+        self.changed()
+    }
+
+    /// Takes what the page says of itself.
+    fn receive(self, content String) void {
+        const parsed = parseMembers(content) else { return }
+        var fields = parsed
+        const event = media.WebText(&fields, "event", "")
+        const position = realMember(&fields, "position")
+        const duration = realMember(&fields, "duration")
+        const volume = realMember(&fields, "volume")
+        self.state.Edit(fn(&state webState) void capture(position, duration, volume) {
+            const place = position else { -1.0 }
+            if position.IsSome() { state.position = reals.Whole(place * 1000.0) }
+            const length = duration else { 0.0 }
+            if length > 0.0 { state.duration = reals.Whole(length * 1000.0) }
+            const level = volume else { state.volume }
+            state.volume = level
+        })
+        if event == "ready" {
+            const waiting = self.state.Edit(fn(&state webState) texts.List {
+                state.ready = true
+                replace state.pending with texts.NewList()
+            })
+            var at = 0
+            while at < waiting.Len() {
+                self.run(waiting.At(at))
+                at += 1
+            }
+            self.changed()
+            return
+        }
+        if event == "playing" {
+            self.setState(.Playing)
+            return
+        }
+        if event == "paused" {
+            self.setState(.Paused)
+            return
+        }
+        if event == "buffering" {
+            self.setState(.Buffering)
+            return
+        }
+        if event == "stopped" {
+            self.setState(.Stopped)
+            return
+        }
+        if event == "ended" {
+            self.setState(.Stopped)
+            cells.Look<media.EmbeddedPlayer>(self.player(), fn(player media.EmbeddedPlayer) void { player.Ended() })
+            return
+        }
+        if event == "error" {
+            const message = media.WebText(&fields, "message", "")
+            self.state.Edit(fn(&state webState) void capture(message) { state.lastError = text.Copy(message) })
+            self.fail(message)
+            return
+        }
+        if event == "open" {
+            self.openExternal(media.WebText(&fields, "uri", ""))
+            return
+        }
+        self.changed()
+    }
+
+    /// Runs a script in the page, or keeps it until the page is ready.
+    fn run(self, script String) void {
+        const surface = self.surface() else { return }
+        const ready = self.state.Edit(fn(&state webState) bool capture(script) {
+            if !state.ready { state.pending.Append(text.Copy(script)) }
+            state.ready
+        })
+        if ready { surface.Run(script) }
+    }
+
+    fn load(self, item media.MediaItem, startMs i64) void {
+        if self.surface().IsNone() { self.build() }
+        self.state.Edit(fn(&state webState) void capture(item, startMs) {
+            state.ready = false
+            state.pending = texts.NewList()
+            state.position = startMs
+            state.duration = item.DurationMs
+            state.lastError = ""
+        })
+        self.setState(.Buffering)
+        const surface = self.surface() else { return }
+        const page = cells.Read<pageBuilder, String>(self.builder, fn(builder pageBuilder) String capture(item, startMs) { builder.make(item, startMs) })
+        surface.LoadHtml(page, .Some(cells.Read<webState, String>(self.state, fn(state webState) String { text.Copy(state.baseUri) })))
+    }
+
+    fn pause(self) void { self.run("window.videosBridge && window.videosBridge.pause()") }
+
+    fn stop(self) void {
+        cells.Look<webview.WebView>(self.surface(), fn(surface webview.WebView) void {
+            surface.Stop()
+            surface.Load("about:blank")
+        })
+        self.state.Edit(fn(&state webState) void {
+            state.ready = false
+            state.pending = texts.NewList()
+        })
+        self.setState(.Stopped)
+    }
+
+    /// Ends the page and forgets the app.
+    fn close(self) void {
+        const visibility = cells.Read<webState, i32>(self.state, fn(state webState) i32 { state.visibility })
+        cells.Look<media.MediaHost>(self.host, fn(host media.MediaHost) void capture(visibility) { host.DisconnectVisibilityChanged(visibility) })
+        cells.Look<webview.WebView>(self.surface(), fn(surface webview.WebView) void { surface.Close() })
+        self.state.Edit(fn(&state webState) void {
+            state.surface = .None
+            state.player = .None
+            state.ready = false
+        })
+    }
+
+    fn perform(self, command media.EmbedCommand) void {
+        match command {
+            Load(load): { self.load(load.Item, load.StartMs) }
+            Play: { self.run("window.videosBridge && window.videosBridge.play()") }
+            Pause: { self.pause() }
+            Seek(position): {
+                const place = position + 0
+                self.state.Edit(fn(&state webState) void capture(place) { state.position = place })
+                self.run("window.videosBridge && window.videosBridge.seek(" + json.DoubleText(reals.Of(place) / 1000.0) + ")")
+            }
+            SetVolume(volume): {
+                const high = if volume > 1.0 { 1.0 } else { volume + 0.0 }
+                const level = if high < 0.0 { 0.0 } else { high }
+                self.state.Edit(fn(&state webState) void capture(level) { state.volume = level })
+                self.run("window.videosBridge && window.videosBridge.volume(" + json.DoubleText(level) + ")")
+            }
+            Stop: { self.stop() }
+            Close: { self.close() }
+        }
+    }
+}
+
+struct pageBuilder { make fn(media.MediaItem, i64) String }
+
+/// Takes a member that is a number.
+fn realMember(&fields json.Members, key String) Option<f64> {
+    const value = fields.Take(key) else { return .None }
+    const number = json.DoubleOf(value)
+    match value {
+        Number(_): .Some(number)
+        _: .None
+    }
+}
+
+/// Makes a player from what writes its page. The page is served as if it came from the base address.
+fn NewWebPlayer(host Option<media.MediaHost>, baseUri String, minWidth i32, minHeight i32, $builder fn(media.MediaItem, i64) String) media.EmbeddedPlayer {
+    const web = WebPlayer {
+        host = cells.Kept<media.MediaHost>(host)
+        builder = cells.NewCell<pageBuilder>(pageBuilder { make = $builder })
+        state = cells.NewCell<webState>(webState {
+            surface = .None minWidth = minWidth minHeight = minHeight baseUri = text.Copy(baseUri) state = .Stopped position = 0 duration = 0
+            volume = 1.0 ready = false pending = texts.NewList() lastError = "" visibility = -1 player = .None
+        })
+    }
+    const shown = web.Clone()
+    const seen = web.state.Clone()
+    const told = web.Clone()
+    const player = media.NewEmbeddedPlayer(
+        fn() Option<sit.WidgetRef> capture($shown) { shown.widget() },
+        minWidth,
+        minHeight,
+        fn() media.EmbedState capture($seen) {
+            cells.Read<webState, media.EmbedState>(seen, fn(state webState) media.EmbedState {
+                media.EmbedState { State = state.state PositionMs = state.position DurationMs = state.duration Volume = state.volume }
+            })
+        },
+        fn(command media.EmbedCommand) void capture($told) { told.perform(command) }
+    )
+    web.state.Edit(fn(&state webState) void capture(player) { state.player = .Some(player.Clone()) })
+    cells.Look<media.MediaHost>(host, fn(app media.MediaHost) void capture(web) {
+        const hiding = web.Clone()
+        const watched = app.Clone()
+        const id = app.OnVisibilityChanged(fn() void capture($hiding, $watched) {
+            const playing = cells.Read<webState, bool>(hiding.state, fn(state webState) bool { media.SamePlaybackState(state.state, .Playing) })
+            if playing && !watched.WindowVisible() { hiding.pause() }
+        })
+        web.state.Edit(fn(&state webState) void capture(id) { state.visibility = id })
+    })
+    player
+}
+
+/// Writes a text as a string of a script that is safe inside a page.
+fn ScriptText(value String) String {
+    var written = "\""
+    var at = 0
+    var letter u32 = 0
+    while cells.NextChar(value, &at, &letter) { written += scriptLetter(letter) }
+    written + "\""
+}
+
+fn scriptLetter(letter u32) String {
+    if letter == 34 || letter == 92 return "\\" + cells.CharText(letter)
+    if letter == 60 return "\\u003c"
+    if letter == 62 return "\\u003e"
+    if letter < 32 return "\\u00" + hexDigit(letter / 16) + hexDigit(letter % 16)
+    if letter == 8232 return "\\u2028"
+    if letter == 8233 return "\\u2029"
+    cells.CharText(letter)
+}
+
+fn hexDigit(value u32) String { cells.CharText(if value < 10 { value + 48 } else { value + 87 }) }
+
+/// The script that lets a page talk to its player.
+fn BridgeScript() String {
+    "\nwindow.videosPost = function (o) {\n" +
+        "  try { window.webkit.messageHandlers.videos.postMessage(JSON.stringify(o)); } catch (e) {}\n};\n"
+}

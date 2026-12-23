@@ -1,0 +1,97 @@
+package singularity.mediaplugins
+
+import sinty
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn fakeLibrespot(folder String) String {
+    const path = gio.BuildFilename(folder, "fake-librespot")
+    writeText(path, texts.Replace("#!/bin/sh\n" +
+        "echo \"$@\" >> \"@DIR@/args.log\"\n" +
+        "N=$(wc -l < \"@DIR@/args.log\")\n" +
+        "DEV=\"\"\n" +
+        "while [ $# -gt 0 ]; do [ \"$1\" = \"--device\" ] && DEV=$2; shift; done\n" +
+        "echo \"[INFO  librespot] Browse to: https://accounts.spotify.com/authorize?client_id=x&response_type=code\"\n" +
+        "echo \"[INFO  librespot_core::session] Authenticated as 'alice' !\"\n" +
+        "printf 'PCMDATA' > \"$DEV\"\n" +
+        "if [ \"$N\" -eq 1 ]; then echo \"[ERROR librespot] connection lost\"; exit 1; fi\n" +
+        "sleep 30\n" +
+        "", "@DIR@", folder))
+    expect(gio.Chmod(path, 493) == 0)
+    path
+}
+
+/// Reads what the player writes in its pipe, twice, and keeps it in a file.
+fn readPipe(pipe String, kept String) void {
+    var turn = 0
+    while turn < 2 {
+        while !gio.FileTest(pipe, gio.FileTestExists()) { gio.Usleep(10000) }
+        const content = readText(pipe) else { continue }
+        const before = readText(kept) else { "" }
+        writeText(kept, before + content + "|")
+        turn += 1
+    }
+}
+
+@threadlocal
+var shownAddress String = ""
+
+fn pumpUntil(limit i64, ready fn() bool) void {
+    const end = gio.GetMonotonicTime() + limit
+    while !ready() && gio.GetMonotonicTime() < end {
+        if !sit.Iterate(false) { gio.Usleep(1000) }
+    }
+}
+
+test "the spotify player starts, writes its sound and starts again when it falls" {
+    sit.Init()
+    const folder = newFolder("librespot")
+    const process = NewLibrespotProcess()
+    const pipe = gio.BuildFilename(folder, "run/librespot.pcm")
+    const cache = gio.BuildFilename(folder, "cache")
+    process.Configure(fakeLibrespot(folder), "Singularity Music", cache, pipe)
+    process.SetRestartDelay(100)
+    const arguments = process.Arguments()
+    expect(arguments.Contains("--enable-oauth") && arguments.Contains("--backend") && arguments.Contains("pipe") && arguments.Contains("Singularity Music"))
+    discard process.AuthUrl.Connect(fn(address String) void { shownAddress.Edit(fn(&shown String) void capture(address) { shown = text.Copy(address) }) })
+    const kept = gio.BuildFilename(folder, "sound")
+    const heardPipe = text.Copy(pipe)
+    const heardFile = text.Copy(kept)
+    expect(sinty.RunInThread(fn() void capture($heardPipe, $heardFile) { readPipe(heardPipe, heardFile) }, fn() void {}))
+    process.Start()
+    expect(process.Running())
+    pumpUntil(8000000, fn() bool capture(process) { process.Starts() >= 2 })
+    expect(process.Starts() == 2)
+    pumpUntil(3000000, fn() bool capture(process, kept) {
+        const sound = readText(kept) else { return false }
+        sound == "PCMDATA|PCMDATA|" && process.SignedIn() && process.Running() && shownAddress.With(fn(shown String) bool { shown != "" })
+    })
+    expect(shownAddress.With(fn(shown String) bool { text.StartsWith(shown, "https://accounts.spotify.com/authorize") }))
+    expect(process.SignedIn() && process.Running())
+    const sound = readText(kept) else { "" }
+    expect(sound == "PCMDATA|PCMDATA|")
+    expect(gio.FileTest(pipe, gio.FileTestExists()) && !gio.FileTest(pipe, gio.FileTestIsRegular()))
+    process.Stop()
+    expect(!process.Running())
+    writeText(gio.BuildFilename(cache, "credentials.json"), "{}")
+    expect(!process.Arguments().Contains("--enable-oauth"))
+    process.HandleLine("[ERROR librespot] Failed to get Spotify access token: Failed to bind server to 127.0.0.1:5588 (Address already in use (os error 98))")
+    expect(text.Contains(process.LastError(), "Another Spotify player"))
+    process.HandleLine("[ERROR librespot_core] Bad credentials")
+    expect(!process.SignedIn() && !process.HasCredentials() && process.LastError() != "")
+}
+
+test "the spotify player gives up when it keeps falling" {
+    sit.Init()
+    const folder = newFolder("librespot-giveup")
+    const process = NewLibrespotProcess()
+    process.Configure("/bin/false", "Singularity Music", gio.BuildFilename(folder, "cache"), gio.BuildFilename(folder, "librespot.pcm"))
+    process.SetRestartDelay(20)
+    process.Start()
+    pumpUntil(5000000, fn() bool capture(process) { text.StartsWith(process.LastError(), "librespot keeps stopping") })
+    expect(process.Starts() == LibrespotMaxRestarts() + 1)
+    expect(text.StartsWith(process.LastError(), "librespot keeps stopping"))
+    process.Stop()
+}

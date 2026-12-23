@@ -1,0 +1,323 @@
+package singularity.mediaplugins
+
+import sinty.mediasources as media
+import sinty.webview as webview
+import sit.gio as gio
+import std.text
+import texts
+
+fn youTubeReply(request mockRequest) mockReply {
+    const path = texts.Slice(request.Path, 0, text.ByteLen(request.Path))
+    const signedIn = request.Bearer("yt-token")
+    if path == "/youtube/v3/search" {
+        if request.Asked("key") != "test-key" && !signedIn return jsonStatus(400, "{\"error\":{\"code\":400,\"errors\":[{\"reason\":\"keyInvalid\"}]}}")
+        if request.Asked("q") == "quota" return jsonStatus(403, "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"quotaExceeded\"}]}}")
+        if request.Asked("pageToken") == "P2" {
+            return jsonReply("{\"pageInfo\":{\"totalResults\":3},\"items\":[{\"id\":{\"kind\":\"youtube#video\",\"videoId\":\"v3\"},\"snippet\":{\"title\":\"Third\",\"channelTitle\":\"Chan\"}}]}")
+        }
+        return jsonReply("{\"nextPageToken\":\"P2\",\"pageInfo\":{\"totalResults\":3},\"items\":[{\"id\":{\"kind\":\"youtube#video\",\"videoId\":\"v1\"},\"snippet\":{\"title\":\"Rock &amp; Roll &quot;Live&quot;\",\"channelTitle\":\"Chan\",\"thumbnails\":{\"high\":{\"url\":\"https://i.ytimg.invalid/v1/hq.jpg\"}}}},{\"id\":{\"kind\":\"youtube#video\",\"videoId\":\"v2\"},\"snippet\":{\"title\":\"Second\",\"channelTitle\":\"Chan\"}}]}")
+    }
+    if path == "/youtube/v3/videos" {
+        if request.Asked("myRating") == "like" {
+            if !signedIn return emptyReply(401)
+            return jsonReply("{\"pageInfo\":{\"totalResults\":1},\"items\":[{\"id\":\"lk1\",\"snippet\":{\"title\":\"Liked One\",\"channelTitle\":\"Chan\",\"publishedAt\":\"2024-03-01T10:00:00Z\",\"thumbnails\":{\"medium\":{\"url\":\"https://i.ytimg.invalid/lk1/mq.jpg\"}}},\"contentDetails\":{\"duration\":\"PT1H2M3S\"},\"status\":{\"embeddable\":true}}]}")
+        }
+        const ids = texts.Split(request.Asked("id"), 44)
+        var listed = ""
+        var at = 0
+        while at < ids.Len() {
+            const shown = if ids.At(at) == "v2" { "false" } else { "true" }
+            if at > 0 { listed += "," }
+            listed += "{\"id\":\"" + ids.At(at) + "\",\"contentDetails\":{\"duration\":\"PT4M5S\"},\"status\":{\"embeddable\":" + shown + "}}"
+            at += 1
+        }
+        return jsonReply("{\"items\":[" + listed + "]}")
+    }
+    if path == "/youtube/v3/subscriptions" {
+        expect(request.Asked("mine") == "true")
+        return jsonReply("{\"pageInfo\":{\"totalResults\":1},\"items\":[{\"snippet\":{\"title\":\"Blender\",\"resourceId\":{\"kind\":\"youtube#channel\",\"channelId\":\"UCblender\"},\"thumbnails\":{\"default\":{\"url\":\"https://i.ytimg.invalid/c.jpg\"}}}}]}")
+    }
+    if path == "/youtube/v3/playlists" {
+        return jsonReply("{\"pageInfo\":{\"totalResults\":1},\"items\":[{\"id\":\"PLmine\",\"snippet\":{\"title\":\"Watch Later Mix\"},\"contentDetails\":{\"itemCount\":2}}]}")
+    }
+    if path == "/youtube/v3/channels" {
+        expect(request.Asked("id") == "UCblender")
+        return jsonReply("{\"items\":[{\"id\":\"UCblender\",\"contentDetails\":{\"relatedPlaylists\":{\"uploads\":\"UUblender\"}}}]}")
+    }
+    if path != "/youtube/v3/playlistItems" return emptyReply(404)
+    if request.Asked("playlistId") == "UUblender" {
+        return jsonReply("{\"pageInfo\":{\"totalResults\":2},\"items\":[{\"snippet\":{\"title\":\"Big Buck Bunny\",\"videoOwnerChannelTitle\":\"Blender\"},\"contentDetails\":{\"videoId\":\"bbb\"}},{\"snippet\":{\"title\":\"Private video\"},\"contentDetails\":{\"videoId\":\"hidden\"}}]}")
+    }
+    jsonReply("{\"pageInfo\":{\"totalResults\":1},\"items\":[{\"snippet\":{\"title\":\"Mix Song\",\"videoOwnerChannelTitle\":\"Band\"},\"contentDetails\":{\"videoId\":\"mx1\"}}]}")
+}
+
+test "youtube searches with a key and shows the lists of an account" {
+    const server = startMock("youtube", youTubeReply)
+    const host = testHost("youtube", media.KindVideo())
+    host.SetValue("youtube", "api-base", .Some(server.Base + "/youtube/v3/"))
+    const source = NewYouTubeSource()
+    source.SetLinks(noLinks())
+    source.SetConfigPaths(texts.NewList())
+    source.Source.Start(host)
+    source.SetLinks(noLinks())
+    expect(!source.Source.IsAvailable())
+    const none = browse(source.Source, "", "")
+    expect(none.Items.Len() == 0 && none.ActionUri == "settings:accounts")
+    const settings = gio.BuildFilename(server.Folder, "oauth-clients.json")
+    writeText(settings, "{\"google\":{\"client_id\":\"x\"},\"youtube\":{\"api_key\":\"test-key\"}}")
+    var paths = texts.NewList()
+    paths.Append($settings)
+    source.SetConfigPaths(paths)
+    expect(source.ApiKey() == "test-key" && source.Source.IsAvailable())
+    host.SetValue("youtube", "api-key", .Some("  user-key "))
+    expect(source.ApiKey() == "user-key")
+    host.SetValue("youtube", "api-key", .None)
+    const keyed = browse(source.Source, "", "")
+    expect(keyed.Items.Len() == 0 && keyed.Notice != "")
+    const found = searching(source.Source, "rock", "")
+    expect(found.Items.Len() == 2 && found.NextToken == "P2" && found.Total == 3)
+    const first = itemAt(found, 0)
+    expect(first.Title == "Rock & Roll \"Live\"" && first.DurationMs == 245000 && first.ImageUrl == "https://i.ytimg.invalid/v1/hq.jpg")
+    expect(first.ExternalUrl == "https://www.youtube.com/watch?v=v1" && itemAt(found, 1).Extra("embeddable") == "false")
+    expect(source.UnitsUsed() == 101)
+    const before = server.Log().Len()
+    expect(searching(source.Source, "rock", "").Items.Len() == 2 && server.Log().Len() == before && source.UnitsUsed() == 101)
+    const more = searching(source.Source, "rock", "P2")
+    expect(more.Items.Len() == 1 && more.NextToken == "")
+    const outside = playing(source.Source, itemAt(found, 1))
+    expect(isExternal(outside) && outside.Uri == "https://www.youtube.com/watch?v=v2")
+    checkYouTubePlayer(source, first)
+    discard searching(source.Source, "quota", "")
+    expect(refusal() == "limited")
+    checkYouTubeAccount(server, host, source)
+    expect(ParseIsoDuration("PT45S") == 45000 && ParseIsoDuration("P1DT1M") == 86460000)
+    server.Stop()
+}
+
+fn checkYouTubePlayer(source YouTubeSource, item media.MediaItem) void {
+    const playback = playing(source.Source, item)
+    if webview.EngineAvailable() {
+        expect(isEmbed(playback) && playback.EmbedPlayer.IsSome() && sentHeader(playback, "Referer") == "https://videos.sinty.dev/")
+    } else {
+        expect(isExternal(playback))
+    }
+    const page = source.PlayerPage("v1", 75000)
+    expect(holds(page, "videoId: \"v1\"") && holds(page, "start: 75") && holds(page, "origin: \"https://videos.sinty.dev\""))
+    expect(holds(page, "https://www.youtube.com/iframe_api"))
+    expect(ScriptText("a\"</script>") == "\"a\\\"\\u003c/script\\u003e\"")
+}
+
+fn checkYouTubeAccount(server mockServer, host media.MediaHost, source YouTubeSource) void {
+    var link = testLink("g1", "google", "https://accounts.google.com", "alice@example.invalid", "yt-token")
+    link.Mechanism = "oauth2"
+    source.SetLinks(oneLink(link))
+    const root = browse(source.Source, "", "")
+    expect(root.Items.Len() == 3 && itemAt(root, 0).Title == "Subscriptions" && itemAt(root, 2).Title == "Liked Videos")
+    const followed = browse(source.Source, itemAt(root, 0).Id, "")
+    expect(followed.Items.Len() == 1 && kindIs(itemAt(followed, 0), "channel") && itemAt(followed, 0).Title == "Blender")
+    const channel = browse(source.Source, itemAt(followed, 0).Id, "")
+    expect(channel.Items.Len() == 1 && itemAt(channel, 0).Title == "Big Buck Bunny" && channel.Title == "Blender")
+    const uploads = host.GetValue("youtube", "uploads-UCblender") else { "" }
+    expect(uploads == "UUblender")
+    const lists = browse(source.Source, itemAt(root, 1).Id, "")
+    expect(lists.Items.Len() == 1 && kindIs(itemAt(lists, 0), "playlist") && itemAt(lists, 0).Subtitle == "2 videos")
+    const mix = browse(source.Source, itemAt(lists, 0).Id, "")
+    expect(mix.Items.Len() == 1 && itemAt(mix, 0).Subtitle == "Band")
+    const liked = browse(source.Source, itemAt(root, 2).Id, "")
+    expect(liked.Items.Len() == 1 && itemAt(liked, 0).DurationMs == 3723000 && itemAt(liked, 0).Year == 2024)
+    expect(server.Saw("GET /youtube/v3/videos?maxResults=25&myRating=like"))
+    expect(!holds(server.LastLine(), "key="))
+}
+
+fn peerTubeReply(request mockRequest) mockReply {
+    if request.Path == "/api/v1/videos" {
+        if request.Asked("sort") == "-trending" && request.Asked("start") == "0" {
+            return jsonReply("{\"total\":3,\"data\":[{\"uuid\":\"u1\",\"name\":\"Free Software Talk\",\"duration\":125,\"thumbnailPath\":\"/static/thumbnails/u1.jpg\",\"publishedAt\":\"2023-05-01T00:00:00Z\",\"channel\":{\"displayName\":\"Talks\",\"name\":\"talks\",\"host\":\"127.0.0.1\"},\"account\":{\"host\":\"127.0.0.1\"}},{\"uuid\":\"u2\",\"name\":\"Remote\",\"duration\":60,\"url\":\"https://other.example.invalid/w/u2\",\"thumbnailPath\":\"/x.jpg\",\"channel\":{\"displayName\":\"Elsewhere\"},\"account\":{\"host\":\"other.example.invalid\"}}]}")
+        }
+        return jsonReply("{\"total\":3,\"data\":[{\"uuid\":\"u3\",\"name\":\"Last\",\"duration\":10,\"channel\":{\"displayName\":\"Talks\"}}]}")
+    }
+    if request.Path == "/api/v1/search/videos" {
+        expect(request.Asked("search") == "linux")
+        return jsonReply(texts.Replace("{\"total\":1,\"data\":[{\"uuid\":\"s1\",\"name\":\"Linux Basics\",\"duration\":300,\"url\":\"@BASE@/w/s1\",\"thumbnailUrl\":\"https://cdn.invalid/s1.jpg\",\"channel\":{\"displayName\":\"Edu\"},\"account\":{\"host\":\"127.0.0.1\"}}]}", "@BASE@", request.Base))
+    }
+    if request.Path == "/api/v1/videos/u1" {
+        return jsonReply(texts.Replace("{\"uuid\":\"u1\",\"files\":[{\"resolution\":{\"id\":2160},\"fileUrl\":\"@BASE@/static/u1-2160.mp4\"},{\"resolution\":{\"id\":720},\"fileUrl\":\"@BASE@/static/u1-720.mp4\"},{\"resolution\":{\"id\":360},\"fileUrl\":\"@BASE@/static/u1-360.mp4\"}],\"streamingPlaylists\":[]}", "@BASE@", request.Base))
+    }
+    if request.Path == "/api/v1/videos/s1" {
+        return jsonReply(texts.Replace("{\"uuid\":\"s1\",\"files\":[],\"streamingPlaylists\":[{\"playlistUrl\":\"@BASE@/static/streaming-playlists/hls/s1/master.m3u8\"}]}", "@BASE@", request.Base))
+    }
+    if request.Path == "/api/v1/video-channels/talks@127.0.0.1/videos" {
+        return jsonReply("{\"total\":1,\"data\":[{\"uuid\":\"c1\",\"name\":\"Channel Clip\",\"duration\":42,\"channel\":{\"displayName\":\"Talks\"}}]}")
+    }
+    emptyReply(404)
+}
+
+test "peertube shows, searches and plays the videos of an instance" {
+    const server = startMock("peertube", peerTubeReply)
+    const host = testHost("peertube", media.KindVideo())
+    const source = NewPeerTubeSource()
+    source.Source.Start(host)
+    host.SetValue("peertube", "instances", .Some(server.Base + "/, " + server.Base))
+    host.SetValue("peertube", "search-index", .Some(""))
+    expect(source.Instances().Len() == 1)
+    const root = browse(source.Source, "", "")
+    expect(root.Items.Len() == 3 && itemAt(root, 0).Title == "Trending")
+    const trending = browse(source.Source, itemAt(root, 0).Id, "")
+    expect(trending.Items.Len() == 2 && trending.Total == 3 && trending.NextToken == "2")
+    const video = itemAt(trending, 0)
+    expect(video.DurationMs == 125000 && video.ImageUrl == server.Base + "/static/thumbnails/u1.jpg" && video.Subtitle == "Talks" && video.Year == 2023)
+    expect(video.Extra("channel") == "talks@127.0.0.1" && itemAt(trending, 1).Attribution == "other.example.invalid")
+    const rest = browse(source.Source, itemAt(root, 0).Id, trending.NextToken)
+    expect(rest.Items.Len() == 1 && rest.NextToken == "")
+    const playback = playing(source.Source, video)
+    expect(isStream(playback) && playback.Uri == server.Base + "/static/u1-720.mp4")
+    const found = searching(source.Source, "linux", "")
+    expect(found.Items.Len() == 1 && itemAt(found, 0).ImageUrl == "https://cdn.invalid/s1.jpg")
+    const listed = playing(source.Source, itemAt(found, 0))
+    expect(isStream(listed) && text.EndsWith(listed.Uri, "master.m3u8"))
+    const channel = browse(source.Source, media.NodeOf(escapedName(server.Base), "channel", "talks@127.0.0.1"), "")
+    expect(channel.Items.Len() == 1 && channel.Title == "Talks")
+    host.SetValue("peertube", "instances", .Some(server.Base + ",https://two.example.invalid"))
+    const two = browse(source.Source, "", "")
+    expect(two.Items.Len() == 2 && itemAt(two, 1).Title == "two.example.invalid")
+    server.Stop()
+}
+
+fn realYouTubeReply(request mockRequest) mockReply {
+    const token = request.Header("authorization")
+    if request.Path == "/youtube/v3/search" {
+        const key = request.Asked("key")
+        if key == "" && token == "" return jsonStatus(403, fixture("youtube-nokey.json", ""))
+        if key == "bad" return jsonStatus(400, fixture("youtube-badkey.json", ""))
+        if key == "quota" return jsonStatus(403, fixture("youtube-quota.json", ""))
+        if key == "off" return jsonStatus(403, fixture("youtube-disabled.json", ""))
+        if token != "" && token != "Bearer good" return jsonStatus(401, fixture("youtube-badtoken.json", ""))
+        return jsonReply(fixture("youtube-search.json", request.Base))
+    }
+    if request.Path == "/youtube/v3/videos" {
+        expect(request.Asked("maxResults") == "")
+        if token == "Bearer narrow" return jsonStatus(403, fixture("youtube-scope.json", ""))
+        return jsonReply(fixture("youtube-videos.json", request.Base))
+    }
+    if request.Path == "/oembed" {
+        expect(request.Asked("format") == "json" && text.StartsWith(request.Asked("url"), "https://www.youtube.com/watch?v="))
+        return jsonReply(fixture("youtube-oembed.json", request.Base))
+    }
+    emptyReply(404)
+}
+
+fn youTubeRefusal(status i32, sample String, account bool) String {
+    refusedWith(YouTubeProblem(ReadYouTubeError(status, fixture(sample, "")), account))
+    refusal()
+}
+
+test "youtube reads the answers of the real service" {
+    const server = startMock("youtube-real", realYouTubeReply)
+    const host = testHost("youtube-real", media.KindVideo())
+    host.SetValue("youtube", "api-base", .Some(server.Base + "/youtube/v3"))
+    host.SetValue("youtube", "oembed-base", .Some(server.Base + "/oembed"))
+    const source = NewYouTubeSource()
+    source.SetConfigPaths(texts.NewList())
+    source.Source.Start(host)
+    source.SetLinks(noLinks())
+    host.SetValue("youtube", "api-key", .Some("good"))
+    const found = searching(source.Source, "big buck bunny", "")
+    expect(server.LastOf("GET /youtube/v3/search") == "GET /youtube/v3/search?key=good&maxResults=25&part=snippet&q=big%20buck%20bunny&safeSearch=moderate&type=video")
+    expect(found.Items.Len() == 2 && found.NextToken == "CAIQAA")
+    expect(starts(itemAt(found, 0).Title, "Big Buck Bunny") && itemAt(found, 0).DurationMs == 635000)
+    expect(itemAt(found, 0).ImageUrl == server.Base + "/vi/aqz-KE-bpKQ/hqdefault.jpg")
+    expect(itemAt(found, 1).Title == "Sintel - Open Movie by Blender Foundation & friends" && itemAt(found, 1).Extra("embeddable") == "false")
+    const second = searching(source.Source, "big buck bunny", "CAIQAA")
+    expect(holds(server.LastOf("GET /youtube/v3/search"), "pageToken=CAIQAA") && second.Items.Len() == 2)
+    host.SetValue("youtube", "api-key", .Some("bad"))
+    discard searching(source.Source, "x bad", "")
+    expect(refusal() == "configure" && holds(refusalText(), "Invalid YouTube API key"))
+    host.SetValue("youtube", "api-key", .Some("quota"))
+    discard searching(source.Source, "x quota", "")
+    expect(refusal() == "limited")
+    host.SetValue("youtube", "api-key", .Some("off"))
+    discard searching(source.Source, "x off", "")
+    expect(refusal() == "configure" && holds(refusalText(), "not enabled"))
+    expect(youTubeRefusal(403, "youtube-nokey.json", false) == "configure")
+    expect(youTubeRefusal(401, "youtube-badtoken.json", true) == "refused")
+    expect(youTubeRefusal(403, "youtube-scope.json", true) == "account")
+    checkYouTubeAddresses(server, host, source)
+    server.Stop()
+}
+
+fn checkYouTubeAddresses(server mockServer, host media.MediaHost, source YouTubeSource) void {
+    var expired = testLink("g1", "google", "https://accounts.google.com", "a@example.invalid", "expired")
+    expired.Mechanism = "oauth2"
+    source.SetLinks(oneLink(expired))
+    host.SetValue("youtube", "api-key", .Some("good"))
+    expect(searching(source.Source, "fallback", "").Items.Len() == 2 && holds(server.LastOf("GET /youtube/v3/search"), "key=good"))
+    source.SetLinks(noLinks())
+    host.SetValue("youtube", "api-key", .None)
+    const short = browse(source.Source, AddressNode() + "https://youtu.be/aqz-KE-bpKQ?t=1m5s", "")
+    expect(short.Items.Len() == 1 && starts(itemAt(short, 0).Title, "Big Buck Bunny") && itemAt(short, 0).Subtitle == "Blender")
+    expect(itemAt(short, 0).Extra("start-ms") == "65000")
+    discard browse(source.Source, AddressNode() + "https://example.org/watch?v=aqz-KE-bpKQ", "")
+    expect(refusal() == "missing")
+    host.SetValue("youtube", "api-key", .Some("good"))
+    const long = browse(source.Source, AddressNode() + "https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PLx", "")
+    expect(itemAt(long, 0).DurationMs == 635000)
+    const shorts = ParseYouTubeAddress("https://m.youtube.com/shorts/abcDEF12345") else { panic("no shorts") }
+    expect(shorts.VideoId == "abcDEF12345")
+    const embedded = ParseYouTubeAddress("https://www.youtube.com/embed/abcDEF12345?start=30") else { panic("no embed") }
+    expect(embedded.StartMs == 30000)
+    const list = ParseYouTubeAddress("https://www.youtube.com/playlist?list=PLabc") else { panic("no list") }
+    expect(list.VideoId == "" && list.PlaylistId == "PLabc")
+    expect(ParseYouTubeAddress("https://vimeo.com/123").IsNone())
+}
+
+fn realPeerTubeReply(request mockRequest) mockReply {
+    if request.Path == "/api/v1/search/videos" return jsonReply(fixture("peertube-sepia-search.json", request.Base))
+    if request.Path == "/api/v1/videos" return jsonReply(fixture("peertube-videos-trending.json", request.Base))
+    if !starts(request.Path, "/api/v1/videos/") return emptyReply(404)
+    if text.EndsWith(request.Path, "/missing0") {
+        return jsonStatus(404, "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"detail\":\"Video not found\",\"status\":404}")
+    }
+    jsonReply(fixture("peertube-video.json", request.Base))
+}
+
+test "peertube reads the answers of the real service" {
+    const server = startMock("peertube-real", realPeerTubeReply)
+    const host = testHost("peertube-real", media.KindVideo())
+    host.SetValue("peertube", "instances", .Some(text.Copy(server.Base)))
+    host.SetValue("peertube", "search-index", .Some(text.Copy(server.Base)))
+    const source = NewPeerTubeSource()
+    source.Source.Start(host)
+    const found = searching(source.Source, "linux", "")
+    expect(server.LastLine() == "GET /api/v1/search/videos?count=24&nsfw=false&search=linux&start=0")
+    expect(found.Items.Len() == 2 && found.Total == 15247 && found.NextToken == "2")
+    const video = itemAt(found, 0)
+    expect(video.Title == "A Sample Talk About Linux" && video.DurationMs == 639000)
+    expect(starts(video.ImageUrl, server.Base + "/lazy-static/thumbnails/"))
+    const playback = playing(source.Source, video)
+    expect(isStream(playback) && text.EndsWith(playback.Uri, "-1080-fragmented.mp4"))
+    const root = browse(source.Source, "", "")
+    const trending = browse(source.Source, itemAt(root, 0).Id, "")
+    expect(server.LastLine() == "GET /api/v1/videos?count=24&nsfw=false&sort=-trending&start=0")
+    expect(trending.Items.Len() == 2 && starts(itemAt(trending, 0).ImageUrl, server.Base + "/lazy-static/"))
+    const opened = browse(source.Source, AddressNode() + server.Base + "/w/sXGnj113k5GYzdzzYmr4cY", "")
+    expect(opened.Items.Len() == 1 && starts(itemAt(opened, 0).Title, "A Sample Talk"))
+    discard browse(source.Source, AddressNode() + server.Base + "/w/missing0", "")
+    expect(refusal() == "missing")
+    const place = ParsePeerTubeAddress("https://framatube.org/videos/watch/3f6a4d43-4f6d-4f98-becd-b5aa629a0fe0") else { panic("no address") }
+    expect(place.Instance == "https://framatube.org")
+    expect(ParsePeerTubeAddress("https://framatube.org/w/p/abcdefgh").IsNone())
+    expect(ParsePeerTubeAddress("https://example.org/about").IsNone())
+    server.Stop()
+}
+
+test "the made up player shows, searches and opens its videos" {
+    const host = testHost("embed", media.KindVideo())
+    const source = NewTestEmbedSource()
+    source.Source.Start(host)
+    const root = browse(source.Source, "", "")
+    expect(root.Items.Len() == 2 && root.Total == 2 && itemAt(root, 0).Title == "Embedded Clock")
+    host.SetValue(TestEmbedId(), "stream-uri", .Some("file:///clip.ogg"))
+    expect(browse(source.Source, "", "").Items.Len() == 3)
+    expect(searching(source.Source, "OUTSIDE", "").Items.Len() == 1)
+    expect(isExternal(playing(source.Source, itemAt(root, 1))) && isEmbed(playing(source.Source, itemAt(root, 0))))
+}

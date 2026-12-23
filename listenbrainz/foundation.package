@@ -1,0 +1,11 @@
+format foundation.package/v1
+name singularity.media_listenbrainz
+version 0.1.0
+language 1
+fcs strict
+native_library c
+native_name media-listenbrainz
+target linux
+source src
+dependency singularity.mediaplugins 0.1.0 path ../sources
+dependency sinty.mediasources 0.1.0 path ../../libsinty-own/repo/mediasources

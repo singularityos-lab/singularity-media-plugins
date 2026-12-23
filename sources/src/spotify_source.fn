@@ -1,0 +1,956 @@
+package singularity.mediaplugins
+
+import reals
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sinty.mediasources as media
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+fn SpotifyId() String { "spotify" }
+
+/// How many items a page holds.
+fn spotifyGroup() i32 { 20 }
+
+/// How many results of each kind a search asks for.
+fn spotifyFound() i32 { 10 }
+
+/// A request to Spotify and who waits for it.
+struct spotifyCall {
+    method String
+    path String
+    body String
+    stop concurrent.Cancellation
+    failed sinty.Callback<media.MediaProblem>
+    done sinty.Callback<media.WebReply>
+
+    fn Clone(self) spotifyCall {
+        spotifyCall {
+            method = text.Copy(self.method) path = text.Copy(self.path) body = text.Copy(self.body) stop = self.stop.Clone()
+            failed = self.failed.Clone() done = self.done.Clone()
+        }
+    }
+
+    fn refuse(self, kind media.MediaProblemKind, message String) void { self.failed.Call(media.NewProblem(kind, message)) }
+}
+
+struct spotifyLimit { until i64 }
+
+/// The web service of Spotify for one account.
+struct SpotifyApi implements col.Cloner<SpotifyApi> {
+    link media.AccountLink
+    agent String
+    limit cells.Cell<spotifyLimit>
+
+    fn Clone(self) SpotifyApi { SpotifyApi { link = self.link.Clone() agent = text.Copy(self.agent) limit = self.limit.Clone() } }
+
+    /// Lets requests go again, whatever Spotify asked before.
+    fn Unblock(self) void { self.limit.Edit(fn(&limit spotifyLimit) void { limit.until = 0 }) }
+
+    fn address(self) String {
+        const base = self.link.Endpoint("spotify-api", "https://api.spotify.com/v1/")
+        if text.EndsWith(base, "/") { base } else { base + "/" }
+    }
+
+    /// Sends a request with the token of the account, once more with a fresh one when it is refused.
+    fn Send(
+        self,
+        method String,
+        path String,
+        body String,
+        stop concurrent.Cancellation,
+        failed sinty.Callback<media.MediaProblem>,
+        $done fn(media.WebReply) void
+    ) void {
+        const call = spotifyCall {
+            method = text.Copy(method) path = text.Copy(path) body = text.Copy(body) stop = stop.Clone() failed = failed.Clone()
+            done = sinty.NewCallback<media.WebReply>($done)
+        }
+        const now = gio.GetRealTime()
+        const until = cells.Read<spotifyLimit, i64>(self.limit, fn(limit spotifyLimit) i64 { limit.until })
+        if now < until {
+            call.refuse(.RateLimited, waitText((until - now) / 1000000 + 1))
+            return
+        }
+        self.attempt(call, false)
+    }
+
+    fn attempt(self, call spotifyCall, again bool) void {
+        const api = self.Clone()
+        const sent = call.Clone()
+        self.link.Credentials(.Music, again, fn(answer Result<sinty.AccountsCredentials, media.MediaProblem>) void capture($api, $sent, again) {
+            match answer {
+                Ok(credentials): { api.ask(sent, credentials.Secret, again) }
+                Err(problem): { sent.failed.Call(problem) }
+            }
+        })
+    }
+
+    fn ask(self, call spotifyCall, token String, again bool) void {
+        const address = if text.StartsWith(call.path, "http") { text.Copy(call.path) } else { self.address() + call.path }
+        var request = media.NewWebCall(call.method, address, self.agent)
+        request.SetHeader("Authorization", "Bearer " + token)
+        if call.body != "" { request.ContentType = "application/json" }
+        request.Body = text.Copy(call.body)
+        const api = self.Clone()
+        const sent = call.Clone()
+        media.RequestWeb(request, call.stop, fn(reply Result<media.WebReply, media.MediaProblem>) void capture($api, $sent, again) {
+            match reply {
+                Ok(answer): { api.judge(sent, answer, again) }
+                Err(problem): { sent.failed.Call(problem) }
+            }
+        })
+    }
+
+    fn judge(self, call spotifyCall, reply media.WebReply, again bool) void {
+        const status = reply.Status
+        if status == 401 && !again {
+            self.attempt(call, true)
+            return
+        }
+        if status == 429 {
+            const wait = i64.From(if reply.RetryAfter > 1 { reply.RetryAfter } else { 1 })
+            const until = gio.GetRealTime() + wait * 1000000
+            self.limit.Edit(fn(&limit spotifyLimit) void capture(until) { limit.until = until })
+            call.refuse(.RateLimited, waitText(wait))
+            return
+        }
+        if status == 403 {
+            const reason = spotifyReason(reply)
+            if text.Contains(reason, "Premium") || reason == "PREMIUM_REQUIRED" {
+                call.refuse(.Unsupported, tr("Controlling playback needs Spotify Premium"))
+                return
+            }
+            call.refuse(.AuthFailed, tr("Spotify refused the request. Your developer app may not include this account."))
+            return
+        }
+        if status == 404 && text.StartsWith(call.path, "me/player") {
+            call.refuse(.NotFound, noDeviceText())
+            return
+        }
+        if status == 401 {
+            const sent = call.Clone()
+            self.link.ReportProblem(.Music, fn() void capture($sent) {
+                sent.refuse(.AuthFailed, tr("Sign in to Spotify again in Online Accounts"))
+            })
+            return
+        }
+        match media.CheckReply(reply, "Spotify") {
+            Ok(_): { call.done.Call(reply) }
+            Err(problem): { call.failed.Call(problem) }
+        }
+    }
+
+    /// Fetches the members of an answer; an empty answer has none.
+    fn Fetch(self, path String, stop concurrent.Cancellation, failed sinty.Callback<media.MediaProblem>, $use fn(&json.Members) void) void {
+        const failure = failed.Clone()
+        const next = newReader($use)
+        self.Send("GET", path, "", stop, failed, fn(reply media.WebReply) void capture($failure, $next) {
+            if reply.Status == 204 || reply.Body == "" {
+                var none = json.NewMembers()
+                next.Call(&none)
+                return
+            }
+            readMembers(reply, failure, next)
+        })
+    }
+}
+
+fn newSpotifyApi(link media.AccountLink, agent String) SpotifyApi {
+    SpotifyApi { link = link.Clone() agent = text.Copy(agent) limit = cells.NewCell<spotifyLimit>(spotifyLimit { until = 0 }) }
+}
+
+fn waitText(seconds i64) String { i18n.Fill1(tr("Spotify asks to wait %d seconds before the next request"), format.I64(seconds)) }
+
+fn noDeviceText() String { tr("Open Spotify on one of your devices first") }
+
+fn spotifyReason(reply media.WebReply) String {
+    const parsed = parseMembers(reply.Body) else { return "" }
+    var fields = parsed
+    var problem = media.WebObject(&fields, "error")
+    const message = media.WebText(&problem, "message", "")
+    media.WebText(&problem, "reason", message)
+}
+
+struct connectState {
+    state media.PlaybackState
+    current Option<media.MediaItem>
+    position i64
+    duration i64
+    volume f64
+    device Option<media.RemoteDevice>
+    poll u32
+    reading bool
+    interval u32
+}
+
+/// The players of a Spotify account, wherever they run.
+struct SpotifyConnect implements col.Cloner<SpotifyConnect> {
+    Player media.RemotePlayer
+    api SpotifyApi
+    state cells.Cell<connectState>
+
+    fn Clone(self) SpotifyConnect { SpotifyConnect { Player = self.Player.Clone() api = self.api.Clone() state = self.state.Clone() } }
+
+    /// Sets how often the state is read while it is on show, in milliseconds.
+    fn SetInterval(self, interval u32) void { self.state.Edit(fn(&state connectState) void capture(interval) { state.interval = interval }) }
+
+    fn setState(self, playing media.PlaybackState) void {
+        self.state.Edit(fn(&state connectState) void capture(playing) { state.state = playing })
+        self.Player.StateChanged()
+    }
+
+    fn setActive(self, active bool) void {
+        const poll = cells.Read<connectState, u32>(self.state, fn(state connectState) u32 { state.poll })
+        if !active {
+            if poll != 0 { discard sit.RemoveSource(poll) }
+            self.state.Edit(fn(&state connectState) void { state.poll = 0 })
+            return
+        }
+        if poll != 0 return
+        self.Refresh(fn() void {})
+        const connect = self.Clone()
+        const interval = cells.Read<connectState, u32>(self.state, fn(state connectState) u32 { state.interval })
+        const id = sit.AddTimeout(sit.PriorityDefault(), interval, fn() bool capture($connect) {
+            connect.Refresh(fn() void {})
+            true
+        })
+        self.state.Edit(fn(&state connectState) void capture(id) { state.poll = id })
+    }
+
+    /// Reads what plays now, unless it is being read already.
+    fn Refresh(self, $done fn() void) void {
+        const busy = self.state.Edit(fn(&state connectState) bool { replace state.reading with true })
+        if busy {
+            done()
+            return
+        }
+        const finished = sinty.NewCallback<bool>(fn(good bool) void capture($done) {
+            discard good
+            done()
+        })
+        const failing = self.Clone()
+        const last = finished.Clone()
+        const failed = sinty.NewCallback<media.MediaProblem>(fn(problem media.MediaProblem) void capture($failing, $last) {
+            gio.Debug("singularity-media-plugins", "spotify: " + problem.Message)
+            failing.state.Edit(fn(&state connectState) void { state.reading = false })
+            last.Call(false)
+        })
+        const connect = self.Clone()
+        self.api.Fetch("me/player", concurrent.NewCancellationSource().Token(), failed, fn(&fields json.Members) void capture($connect, $finished) {
+            connect.Apply(&fields)
+            connect.state.Edit(fn(&state connectState) void { state.reading = false })
+            finished.Call(true)
+        })
+    }
+
+    /// Takes the state from an answer of Spotify.
+    fn Apply(self, &fields json.Members) void {
+        if !fields.Has("is_playing") {
+            self.state.Edit(fn(&state connectState) void {
+                state.state = .Stopped
+                state.current = .None
+            })
+            self.Player.StateChanged()
+            return
+        }
+        const playing = media.WebFlag(&fields, "is_playing", false)
+        const position = media.WebNumber(&fields, "progress_ms", 0)
+        var current Option<media.MediaItem> = .None
+        match objectOf(&fields, "item") {
+            Some(found): {
+                var song = found
+                current = .Some(spotifyTrack(self.api.link, &song))
+            }
+            None: {}
+        }
+        var device Option<media.RemoteDevice> = .None
+        match objectOf(&fields, "device") {
+            Some(found): {
+                var described = found
+                device = .Some(spotifyDevice(&described))
+            }
+            None: {}
+        }
+        self.state.Edit(fn(&state connectState) void capture(playing, position, &current, &device) {
+            state.state = if playing { .Playing } else { .Paused }
+            state.position = position
+            match replace current with .None {
+                Some(item): {
+                    state.duration = item.DurationMs
+                    state.current = .Some($item)
+                }
+                None: {}
+            }
+            match replace device with .None {
+                Some(found): {
+                    if found.Volume >= 0 { state.volume = f64.From(found.Volume) / 100.0 }
+                    state.device = .Some($found)
+                }
+                None: {}
+            }
+        })
+        self.Player.StateChanged()
+    }
+
+    fn devices(self, failed sinty.Callback<media.MediaProblem>, $done fn(col.Vec<media.RemoteDevice>) void) void {
+        self.api.Fetch("me/player/devices", concurrent.NewCancellationSource().Token(), failed, fn(&fields json.Members) void capture($done) {
+            var list = col.NewVec<media.RemoteDevice>()
+            discard eachObject(&fields, "devices", fn(&device json.Members) void capture(&list) { list.Push(spotifyDevice(&device)) })
+            done(list)
+        })
+    }
+
+    /// Sends a command, runs after when it is taken, and answers.
+    fn order(self, method String, path String, body String, answer sinty.Callback<Result<col.Vec<media.RemoteDevice>, media.MediaProblem>>, $after fn(SpotifyConnect) void) void {
+        const connect = self.Clone()
+        const waiting = answer.Clone()
+        const failed = failing<col.Vec<media.RemoteDevice>>(answer)
+        self.api.Send(method, path, body, concurrent.NewCancellationSource().Token(), failed, fn(reply media.WebReply) void capture($connect, $waiting, $after) {
+            discard reply
+            after(connect)
+            waiting.Call(.Ok(col.NewVec<media.RemoteDevice>()))
+        })
+    }
+
+    /// Sends a command, reads the new state and answers.
+    fn orderAndRead(self, method String, path String, body String, answer sinty.Callback<Result<col.Vec<media.RemoteDevice>, media.MediaProblem>>) void {
+        const connect = self.Clone()
+        const waiting = answer.Clone()
+        const failed = failing<col.Vec<media.RemoteDevice>>(answer)
+        self.api.Send(method, path, body, concurrent.NewCancellationSource().Token(), failed, fn(reply media.WebReply) void capture($connect, $waiting) {
+            discard reply
+            const last = waiting.Clone()
+            connect.Refresh(fn() void capture($last) { last.Call(.Ok(col.NewVec<media.RemoteDevice>())) })
+        })
+    }
+
+    fn play(self, item media.MediaItem, body String, path String, answer sinty.Callback<Result<col.Vec<media.RemoteDevice>, media.MediaProblem>>) void {
+        const song = item.Clone()
+        self.order("PUT", path, body, answer, fn(connect SpotifyConnect) void capture($song) {
+            connect.state.Edit(fn(&state connectState) void capture(song) {
+                state.current = .Some(song.Clone())
+                state.duration = song.DurationMs
+                state.position = 0
+                state.state = .Playing
+            })
+            connect.Player.StateChanged()
+            const later = connect.Clone()
+            discard sit.AddTimeout(sit.PriorityDefault(), 600, fn() bool capture($later) {
+                later.Refresh(fn() void {})
+                false
+            })
+        })
+    }
+
+    fn playItem(self, play media.RemotePlay, answer sinty.Callback<Result<col.Vec<media.RemoteDevice>, media.MediaProblem>>) void {
+        const uri = SpotifyUri(play.Item)
+        const place = match play.Context {
+            Some(found): SpotifyUri(found)
+            None: ""
+        }
+        const whole = text.StartsWith(place, "spotify:playlist:") || text.StartsWith(place, "spotify:album:")
+        const body = if whole {
+            "{\"context_uri\":\"" + place + "\",\"offset\":{\"uri\":\"" + uri + "\"}}"
+        } else {
+            "{\"uris\":[\"" + uri + "\"]}"
+        }
+        const ready = cells.Read<connectState, bool>(self.state, fn(state connectState) bool {
+            cells.Peek<media.RemoteDevice, bool>(state.device, false, fn(device media.RemoteDevice) bool { device.Active })
+        })
+        if ready {
+            self.play(play.Item, body, "me/player/play", answer)
+            return
+        }
+        const connect = self.Clone()
+        const song = play.Item.Clone()
+        const waiting = answer.Clone()
+        self.devices(failing<col.Vec<media.RemoteDevice>>(answer), fn(list col.Vec<media.RemoteDevice>) void capture($connect, $song, $body, $waiting) {
+            if list.Len() == 0 {
+                waiting.Call(.Err(media.NewProblem(.NotFound, noDeviceText())))
+                return
+            }
+            var pick = text.Copy(col.At(list, 0).Id)
+            list.Each(fn(at i32, device media.RemoteDevice) void capture(&pick) {
+                discard at
+                if device.Active { pick = text.Copy(device.Id) }
+            })
+            connect.play(song, body, "me/player/play?device_id=" + gio.UriEscapeString(pick, "", false), waiting)
+        })
+    }
+
+    /// Adds a song to what the devices play next.
+    fn AddToQueue(self, item media.MediaItem, answer sinty.Callback<Result<col.Vec<media.RemoteDevice>, media.MediaProblem>>) void {
+        self.order("POST", "me/player/queue?uri=" + gio.UriEscapeString(SpotifyUri(item), "", false), "", answer, fn(connect SpotifyConnect) void {
+            discard connect
+        })
+    }
+
+    fn perform(self, request media.RemoteRequest) void {
+        const answer = request.Done.Clone()
+        match request.Command {
+            Devices: {
+                const waiting = answer.Clone()
+                self.devices(failing<col.Vec<media.RemoteDevice>>(answer), fn(list col.Vec<media.RemoteDevice>) void capture($waiting) {
+                    waiting.Call(.Ok(col.CloneVec(list)))
+                })
+            }
+            Transfer(target): {
+                const play = if target.Play { "true" } else { "false" }
+                self.orderAndRead("PUT", "me/player", "{\"device_ids\":[\"" + target.DeviceId + "\"],\"play\":" + play + "}", answer)
+            }
+            PlayItem(play): { self.playItem(play, answer) }
+            Resume: { self.order("PUT", "me/player/play", "", answer, fn(connect SpotifyConnect) void { connect.setState(.Playing) }) }
+            Pause: { self.order("PUT", "me/player/pause", "", answer, fn(connect SpotifyConnect) void { connect.setState(.Paused) }) }
+            Next: { self.orderAndRead("POST", "me/player/next", "", answer) }
+            Previous: { self.orderAndRead("POST", "me/player/previous", "", answer) }
+            Seek(position): {
+                const place = position + 0
+                self.order("PUT", "me/player/seek?position_ms=" + format.I64(place), "", answer, fn(connect SpotifyConnect) void capture(place) {
+                    connect.state.Edit(fn(&state connectState) void capture(place) { state.position = place })
+                    connect.Player.StateChanged()
+                })
+            }
+            SetVolume(volume): {
+                const high = if volume > 1.0 { 1.0 } else { volume + 0.0 }
+                const level = if high < 0.0 { 0.0 } else { high }
+                const percent = reals.Whole(level * 100.0 + 0.5)
+                const share = i32.From(percent) else { 0 }
+                self.order("PUT", "me/player/volume?volume_percent=" + format.I32(share), "", answer, fn(connect SpotifyConnect) void capture(share) {
+                    connect.state.Edit(fn(&state connectState) void capture(share) { state.volume = f64.From(share) / 100.0 })
+                    connect.Player.StateChanged()
+                })
+            }
+            SetActive(active): {
+                const wanted = active == true
+                self.setActive(wanted)
+                answer.Call(.Ok(col.NewVec<media.RemoteDevice>()))
+            }
+        }
+    }
+}
+
+fn newSpotifyConnect(api SpotifyApi) SpotifyConnect {
+    const state = cells.NewCell<connectState>(connectState {
+        state = .Stopped current = .None position = 0 duration = 0 volume = 1.0 device = .None poll = 0 reading = false interval = 1000
+    })
+    const seen = state.Clone()
+    const slot = cells.NewCell<connectSlot>(connectSlot { connect = .None })
+    const handler = slot.Clone()
+    const player = media.NewRemotePlayer(
+        fn() media.RemoteState capture($seen) { readConnect(seen) },
+        fn(request media.RemoteRequest) void capture($handler) {
+            const known = cells.Read<connectSlot, Option<SpotifyConnect>>(handler, fn(slot connectSlot) Option<SpotifyConnect> {
+                cells.Kept<SpotifyConnect>(slot.connect)
+            })
+            const connect = known else { return }
+            connect.perform(request)
+        }
+    )
+    const connect = SpotifyConnect { Player = player.Clone() api = api.Clone() state = state.Clone() }
+    slot.Edit(fn(&slot connectSlot) void capture(connect) { slot.connect = .Some(connect.Clone()) })
+    connect
+}
+
+struct connectSlot { connect Option<SpotifyConnect> }
+
+fn readConnect(cell cells.Cell<connectState>) media.RemoteState {
+    cells.Read<connectState, media.RemoteState>(cell, fn(state connectState) media.RemoteState {
+        media.RemoteState {
+            State = state.state Current = cells.Kept<media.MediaItem>(state.current) PositionMs = state.position DurationMs = state.duration
+            Volume = state.volume Device = cells.Kept<media.RemoteDevice>(state.device)
+        }
+    })
+}
+
+/// The address Spotify knows an item by.
+fn SpotifyUri(item media.MediaItem) String {
+    const node = media.ParseNode(item.Id) else { return "" }
+    if text.StartsWith(node.Id, "spotify:") return text.Copy(node.Id)
+    "spotify:" + node.Kind + ":" + node.Id
+}
+
+/// Takes a member that is an object, or nothing.
+fn objectOf(&fields json.Members, key String) Option<json.Members> {
+    const value = fields.Take(key) else { return .None }
+    match value {
+        Object(found): .Some(json.MembersOf($found))
+        _: .None
+    }
+}
+
+fn spotifyImage(&fields json.Members) String {
+    var images = media.WebObjects(&fields, "images")
+    var address = ""
+    if images.Len() > 0 { images.Edit(0, fn(&image json.Members) void capture(&address) { address = media.WebText(&image, "url", "") }) }
+    address
+}
+
+fn spotifyArtists(&fields json.Members) String {
+    var names = texts.NewList()
+    discard eachObject(&fields, "artists", fn(&artist json.Members) void capture(&names) { names.Append(media.WebText(&artist, "name", "")) })
+    texts.Join(names, ", ")
+}
+
+fn spotifyItem(link media.AccountLink, kind String, id String, shape media.ItemKind, &fields json.Members) media.MediaItem {
+    var item = media.NewMediaItem(SpotifyId(), media.NodeOf(link.Id, kind, id), shape, media.WebText(&fields, "name", ""))
+    var links = media.WebObject(&fields, "external_urls")
+    item.Attribution = "Spotify"
+    item.ExternalUrl = media.WebText(&links, "spotify", "")
+    item.ExternalLabel = tr("Open Spotify")
+    item
+}
+
+fn spotifyTrack(link media.AccountLink, &fields json.Members) media.MediaItem {
+    const id = media.WebText(&fields, "id", "")
+    const uri = media.WebText(&fields, "uri", "spotify:track:" + id)
+    var item = spotifyItem(link, "track", uri, .Track, &fields)
+    item.Artist = spotifyArtists(&fields)
+    item.Subtitle = text.Copy(item.Artist)
+    var album = media.WebObject(&fields, "album")
+    item.Album = media.WebText(&album, "name", "")
+    item.ImageUrl = spotifyImage(&album)
+    item.DurationMs = media.WebNumber(&fields, "duration_ms", 0)
+    item.TrackNumber = smallNumber(&fields, "track_number", 0)
+    item.Playable = media.WebFlag(&fields, "is_playable", true)
+    item
+}
+
+fn spotifyAlbum(link media.AccountLink, &fields json.Members) media.MediaItem {
+    var item = spotifyItem(link, "album", media.WebText(&fields, "id", ""), .Album, &fields)
+    item.Artist = spotifyArtists(&fields)
+    item.Subtitle = text.Copy(item.Artist)
+    item.ImageUrl = spotifyImage(&fields)
+    const date = media.WebText(&fields, "release_date", "")
+    if text.ByteLen(date) >= 4 { item.Year = smallCount(texts.Slice(date, 0, 4), 0) }
+    item
+}
+
+fn spotifyPlaylist(link media.AccountLink, &fields json.Members) media.MediaItem {
+    var item = spotifyItem(link, "playlist", media.WebText(&fields, "id", ""), .Playlist, &fields)
+    var owner = media.WebObject(&fields, "owner")
+    item.Subtitle = media.WebText(&owner, "display_name", "")
+    item.ImageUrl = spotifyImage(&fields)
+    item
+}
+
+fn spotifyArtist(link media.AccountLink, &fields json.Members) media.MediaItem {
+    var item = spotifyItem(link, "artist", media.WebText(&fields, "id", ""), .Artist, &fields)
+    item.ImageUrl = spotifyImage(&fields)
+    item
+}
+
+fn spotifyDevice(&fields json.Members) media.RemoteDevice {
+    const id = media.WebText(&fields, "id", "")
+    var device = media.NewRemoteDevice(id, media.WebText(&fields, "name", ""))
+    device.Kind = texts.Lower(media.WebText(&fields, "type", ""))
+    device.Active = media.WebFlag(&fields, "is_active", false)
+    device.Restricted = media.WebFlag(&fields, "is_restricted", false)
+    device.Volume = smallNumber(&fields, "volume_percent", -1)
+    device
+}
+
+fn spotifyFolder(link media.AccountLink, kind String, title String, icon String) media.MediaItem {
+    var item = media.NewMediaItem(SpotifyId(), media.NodeOf(link.Id, kind, ""), .Folder, title)
+    item.SetExtra("icon", icon)
+    item
+}
+
+fn pagedPath(path String, offset i32, limit i32) String {
+    path + (if text.Contains(path, "?") { "&" } else { "?" }) + "limit=" + format.I32(limit) + "&offset=" + format.I32(offset)
+}
+
+/// Sets how many items there are and where the next page starts.
+fn endPage(&page media.MediaPage, &fields json.Members, offset i32) void {
+    page.Total = smallNumber(&fields, "total", page.Items.Len())
+    page.NextToken = media.NextPageToken(offset, page.Items.Len(), page.Total)
+}
+
+/// Tells whether an entry is a song and not an episode.
+fn isSpotifySong(&fields json.Members) bool { media.WebText(&fields, "type", "track") == "track" }
+
+struct spotifyParts {
+    apis col.Map<SpotifyApi>
+    players col.Map<SpotifyConnect>
+}
+
+/// The music of the Spotify account of a person, played on the devices of Spotify.
+struct SpotifySource implements col.Cloner<SpotifySource> {
+    Source media.MediaSource
+    base accountBase
+    parts cells.Cell<spotifyParts>
+
+    fn Clone(self) SpotifySource { SpotifySource { Source = self.Source.Clone() base = self.base.Clone() parts = self.parts.Clone() } }
+
+    /// Uses these accounts in place of the ones of the desktop.
+    fn SetLinks(self, links col.Vec<media.AccountLink>) void { self.base.setLinks(links) }
+
+    fn start(self, host media.MediaHost) void {
+        const source = self.Source.Clone()
+        self.base.start(host, fn() void capture($source) { source.Changed() })
+    }
+
+    fn stop(self) void {
+        self.base.stop()
+        const players = cells.Read<spotifyParts, col.Vec<SpotifyConnect>>(self.parts, fn(parts spotifyParts) col.Vec<SpotifyConnect> {
+            var list = col.NewVec<SpotifyConnect>()
+            parts.players.Each(fn(id String, player SpotifyConnect) void capture(&list) {
+                discard id
+                list.Push(player.Clone())
+            })
+            list
+        })
+        players.Each(fn(at i32, player SpotifyConnect) void {
+            discard at
+            player.setActive(false)
+        })
+    }
+
+    fn links(self) col.Vec<media.AccountLink> { self.base.links(.Music) }
+
+    fn Api(self, link media.AccountLink) SpotifyApi {
+        const agent = self.base.agent()
+        cells.Change<spotifyParts, SpotifyApi>(self.parts, fn(&parts spotifyParts) SpotifyApi capture(link, agent) {
+            const known = col.Get<SpotifyApi>(parts.apis, link.Id)
+            const api = known else { newSpotifyApi(link, agent) }
+            parts.apis.Set(link.Id, api.Clone())
+            api
+        })
+    }
+
+    /// The remote player of an account.
+    fn Connect(self, link media.AccountLink) SpotifyConnect {
+        const api = self.Api(link)
+        const known = cells.Read<spotifyParts, Option<SpotifyConnect>>(self.parts, fn(parts spotifyParts) Option<SpotifyConnect> capture(link) {
+            col.Get<SpotifyConnect>(parts.players, link.Id)
+        })
+        const connect = known else { newSpotifyConnect(api) }
+        self.parts.Edit(fn(&parts spotifyParts) void capture(link, connect) { parts.players.Set(link.Id, connect.Clone()) })
+        connect
+    }
+
+    fn browse(self, request media.PageRequest) void {
+        const all = self.links()
+        if all.Len() == 0 {
+            request.Done.Call(.Ok(accountsPage("Spotify", spotifySignIn())))
+            return
+        }
+        if request.Node == "" {
+            request.Done.Call(.Ok(spotifyRoot(col.At(all, 0))))
+            return
+        }
+        const node = media.ParseNode(request.Node) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+            return
+        }
+        const link = linkOf(all, node.LinkId) else {
+            request.Done.Call(.Err(media.NewProblem(.NeedsAccount, spotifySignIn())))
+            return
+        }
+        const visit = spotifyVisit {
+            api = self.Api(link) link = link.Clone() id = text.Copy(node.Id) offset = media.PageOffset(request.Token) token = text.Copy(request.Token)
+            stop = request.Stop.Clone() answer = request.Done.Clone()
+        }
+        visit.open(node.Kind)
+    }
+
+    fn search(self, request media.PageRequest) void {
+        const all = self.links()
+        if all.Len() == 0 {
+            request.Done.Call(.Ok(accountsPage("Spotify", spotifySignIn())))
+            return
+        }
+        const link = col.At(all, 0)
+        const offset = media.PageOffset(request.Token)
+        const path = "search?q=" + gio.UriEscapeString(request.Query, "", false) + "&type=track,album,artist,playlist&limit=" +
+            format.I32(spotifyFound()) + "&offset=" + format.I32(offset)
+        const answer = request.Done.Clone()
+        const owner = link.Clone()
+        self.Api(link).Fetch(path, request.Stop, failing<media.MediaPage>(request.Done), fn(&fields json.Members) void capture($owner, $answer, offset) {
+            answer.Call(.Ok(spotifyResults(owner, &fields, offset)))
+        })
+    }
+
+    /// The remote player for an item, of its own account or of the first one.
+    fn playerOf(self, item media.MediaItem) Option<SpotifyConnect> {
+        const all = self.links()
+        if all.Len() == 0 return .None
+        match media.ParseNode(item.Id) {
+            Some(node): {
+                match linkOf(all, node.LinkId) {
+                    Some(link): { return .Some(self.Connect(link)) }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        .Some(self.Connect(col.At(all, 0)))
+    }
+
+    fn resolve(self, request media.PlayRequest) void {
+        const player = self.playerOf(request.Item) else {
+            request.Done.Call(.Err(media.NewProblem(.NeedsAccount, spotifySignIn())))
+            return
+        }
+        request.Done.Call(.Ok(media.RemotePlayback(player.Player)))
+    }
+
+    fn enqueue(self, request media.PlayRequest) void {
+        const player = self.playerOf(request.Item) else {
+            request.Done.Call(.Err(media.NewProblem(.NeedsAccount, spotifySignIn())))
+            return
+        }
+        const waiting = request.Done.Clone()
+        const remote = player.Player.Clone()
+        const taken = sinty.NewCallback<Result<col.Vec<media.RemoteDevice>, media.MediaProblem>>(
+            fn(result Result<col.Vec<media.RemoteDevice>, media.MediaProblem>) void capture($waiting, $remote) {
+                match result {
+                    Ok(_): { waiting.Call(.Ok(media.RemotePlayback(remote))) }
+                    Err(problem): { waiting.Call(.Err(problem.Clone())) }
+                }
+            }
+        )
+        player.AddToQueue(request.Item, taken)
+    }
+}
+
+/// A page of Spotify that is being opened.
+struct spotifyVisit {
+    api SpotifyApi
+    link media.AccountLink
+    id String
+    offset i32
+    token String
+    stop concurrent.Cancellation
+    answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>
+
+    fn Clone(self) spotifyVisit {
+        spotifyVisit {
+            api = self.api.Clone() link = self.link.Clone() id = text.Copy(self.id) offset = self.offset token = text.Copy(self.token)
+            stop = self.stop.Clone() answer = self.answer.Clone()
+        }
+    }
+
+    fn fetch(self, path String, $use fn(&json.Members) void) void {
+        self.api.Fetch(path, self.stop, failing<media.MediaPage>(self.answer), $use)
+    }
+
+    fn open(self, kind String) void {
+        if kind == "liked" {
+            self.list(tr("Liked Songs"), "me/tracks", "track", fn(link media.AccountLink, &song json.Members) media.MediaItem { spotifyTrack(link, &song) })
+            return
+        }
+        if kind == "playlists" {
+            self.list(tr("Playlists"), "me/playlists", "", fn(link media.AccountLink, &entry json.Members) media.MediaItem { spotifyPlaylist(link, &entry) })
+            return
+        }
+        if kind == "albums" {
+            self.list(tr("Albums"), "me/albums", "album", fn(link media.AccountLink, &entry json.Members) media.MediaItem { spotifyAlbum(link, &entry) })
+            return
+        }
+        if kind == "artist" {
+            const path = "artists/" + self.id + "/albums?include_groups=album,single"
+            self.list(tr("Albums"), path, "", fn(link media.AccountLink, &entry json.Members) media.MediaItem { spotifyAlbum(link, &entry) })
+            return
+        }
+        if kind == "artists" {
+            self.openArtists()
+            return
+        }
+        if kind == "queue" {
+            self.openQueue()
+            return
+        }
+        if kind == "playlist" {
+            self.openPlaylist()
+            return
+        }
+        if kind == "album" {
+            self.openAlbum()
+            return
+        }
+        self.answer.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+    }
+
+    /// Opens a list whose entries are what is shown, or hold it in a member.
+    fn list(self, title String, path String, member String, $read fn(media.AccountLink, &json.Members) media.MediaItem) void {
+        const visit = self.Clone()
+        const name = text.Copy(title)
+        const inside = text.Copy(member)
+        self.fetch(pagedPath(path, self.offset, spotifyGroup()), fn(&fields json.Members) void capture($visit, $name, $inside, $read) {
+            var page = media.NewMediaPage(name)
+            discard eachObject(&fields, "items", fn(&entry json.Members) void capture(&page, visit, inside, read) {
+                if inside == "" {
+                    page.Add(read(visit.link, &entry))
+                    return
+                }
+                match objectOf(&entry, inside) {
+                    Some(found): {
+                        var held = found
+                        page.Add(read(visit.link, &held))
+                    }
+                    None: {}
+                }
+            })
+            endPage(&page, &fields, visit.offset)
+            visit.answer.Call(.Ok($page))
+        })
+    }
+
+    fn openArtists(self) void {
+        const after = if self.token != "" { "&after=" + gio.UriEscapeString(self.token, "", false) } else { "" }
+        const visit = self.Clone()
+        self.fetch("me/following?type=artist&limit=" + format.I32(spotifyGroup()) + after, fn(&answer json.Members) void capture($visit) {
+            var fields = media.WebObject(&answer, "artists")
+            var page = media.NewMediaPage(tr("Artists"))
+            discard eachObject(&fields, "items", fn(&entry json.Members) void capture(&page, visit) { page.Add(spotifyArtist(visit.link, &entry)) })
+            page.Total = smallNumber(&fields, "total", page.Items.Len())
+            var cursors = media.WebObject(&fields, "cursors")
+            page.NextToken = media.WebText(&cursors, "after", "")
+            visit.answer.Call(.Ok($page))
+        })
+    }
+
+    fn openQueue(self) void {
+        const visit = self.Clone()
+        self.fetch("me/player/queue", fn(&fields json.Members) void capture($visit) {
+            var page = media.NewMediaPage(tr("Queue"))
+            match objectOf(&fields, "currently_playing") {
+                Some(found): {
+                    var song = found
+                    if isSpotifySong(&song) { page.Add(spotifyTrack(visit.link, &song)) }
+                }
+                None: {}
+            }
+            discard eachObject(&fields, "queue", fn(&song json.Members) void capture(&page, visit) {
+                if isSpotifySong(&song) && page.Items.Len() < spotifyGroup() { page.Add(spotifyTrack(visit.link, &song)) }
+            })
+            if page.Items.Len() == 0 { page.Notice = tr("Nothing is queued on your Spotify devices.") }
+            visit.answer.Call(.Ok($page))
+        })
+    }
+
+    /// Opens a playlist at its new address, and at the old one when Spotify does not know the first.
+    fn openPlaylist(self) void {
+        const older = self.Clone()
+        const failed = sinty.NewCallback<media.MediaProblem>(fn(problem media.MediaProblem) void capture($older) {
+            match problem.Kind {
+                NotFound: {
+                    const visit = older.Clone()
+                    older.fetch(pagedPath("playlists/" + older.id + "/tracks", older.offset, spotifyGroup()), fn(&fields json.Members) void capture($visit) {
+                        visit.showPlaylist(&fields)
+                    })
+                }
+                _: { older.answer.Call(.Err(problem.Clone())) }
+            }
+        })
+        const visit = self.Clone()
+        self.api.Fetch(pagedPath("playlists/" + self.id + "/items", self.offset, spotifyGroup()), self.stop, failed, fn(&fields json.Members) void capture($visit) {
+            visit.showPlaylist(&fields)
+        })
+    }
+
+    fn showPlaylist(self, &fields json.Members) void {
+        var page = media.NewMediaPage(tr("Playlist"))
+        discard eachObject(&fields, "items", fn(&entry json.Members) void capture(&page, self) {
+            const fresh = objectOf(&entry, "item")
+            const found = if fresh.IsSome() { fresh } else { objectOf(&entry, "track") }
+            match found {
+                Some(held): {
+                    var song = held
+                    if isSpotifySong(&song) { page.Add(spotifyTrack(self.link, &song)) }
+                }
+                None: {}
+            }
+        })
+        endPage(&page, &fields, self.offset)
+        self.answer.Call(.Ok($page))
+    }
+
+    fn openAlbum(self) void {
+        const visit = self.Clone()
+        self.fetch("albums/" + self.id, fn(&album json.Members) void capture($visit) {
+            const name = media.WebText(&album, "name", "")
+            const image = spotifyImage(&album)
+            const next = visit.Clone()
+            const path = pagedPath("albums/" + visit.id + "/tracks", visit.offset, spotifyGroup())
+            visit.fetch(path, fn(&fields json.Members) void capture($next, $name, $image) {
+                var page = media.NewMediaPage(name)
+                discard eachObject(&fields, "items", fn(&entry json.Members) void capture(&page, next, name, image) {
+                    const known = entry.Has("album")
+                    var song = spotifyTrack(next.link, &entry)
+                    if !known {
+                        song.Album = text.Copy(name)
+                        song.ImageUrl = text.Copy(image)
+                    }
+                    page.Add($song)
+                })
+                endPage(&page, &fields, next.offset)
+                next.answer.Call(.Ok($page))
+            })
+        })
+    }
+}
+
+fn spotifyRoot(link media.AccountLink) media.MediaPage {
+    var page = media.NewMediaPage("Spotify")
+    page.Add(spotifyFolder(link, "liked", tr("Liked Songs"), "singularity-music-liked"))
+    page.Add(spotifyFolder(link, "playlists", tr("Playlists"), "singularity-music-playlist"))
+    page.Add(spotifyFolder(link, "albums", tr("Albums"), "singularity-music-album"))
+    page.Add(spotifyFolder(link, "artists", tr("Artists"), "singularity-music-artist"))
+    page.Add(spotifyFolder(link, "queue", tr("Queue"), "singularity-music-queue"))
+    page
+}
+
+fn spotifyResults(link media.AccountLink, &fields json.Members, offset i32) media.MediaPage {
+    var page = media.NewMediaPage(tr("Results"))
+    var songs = media.WebObject(&fields, "tracks")
+    discard eachObject(&songs, "items", fn(&song json.Members) void capture(&page, link) { page.Add(spotifyTrack(link, &song)) })
+    const most = smallNumber(&songs, "total", 0)
+    if offset == 0 {
+        var artists = media.WebObject(&fields, "artists")
+        discard eachObject(&artists, "items", fn(&entry json.Members) void capture(&page, link) { page.Add(spotifyArtist(link, &entry)) })
+        var albums = media.WebObject(&fields, "albums")
+        discard eachObject(&albums, "items", fn(&entry json.Members) void capture(&page, link) { page.Add(spotifyAlbum(link, &entry)) })
+        var playlists = media.WebObject(&fields, "playlists")
+        discard eachObject(&playlists, "items", fn(&entry json.Members) void capture(&page, link) { page.Add(spotifyPlaylist(link, &entry)) })
+    }
+    const next = offset + spotifyFound()
+    if next < most && next < 100 { page.NextToken = format.I32(next) }
+    page
+}
+
+fn spotifySignIn() String { tr("Sign in to Spotify in Online Accounts with your own developer client ID.") }
+
+fn NewSpotifySource() SpotifySource {
+    const source = SpotifySource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = SpotifyId() Title = "Spotify" IconName = "audio-x-generic-symbolic" Kinds = media.KindAudio()
+            Features = media.FeatureBrowse() | media.FeatureSearch() | media.FeatureRemote() | media.FeatureIsolated() AccountCapability = "music"
+        })
+        base = newAccountBase("spotify")
+        parts = cells.NewCell<spotifyParts>(spotifyParts { apis = col.NewMap<SpotifyApi>() players = col.NewMap<SpotifyConnect>() })
+    }
+    const starting = source.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) { starting.start(host) })
+    const stopping = source.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.stop() })
+    const asked = source.Clone()
+    source.Source.SetTrouble(fn() String capture($asked) { if asked.links().Len() > 0 { "" } else { spotifySignIn() } })
+    const browsing = source.Clone()
+    source.Source.SetBrowse(fn(request media.PageRequest) void capture($browsing) { browsing.browse(request) })
+    const searching = source.Clone()
+    source.Source.SetSearch(fn(request media.PageRequest) void capture($searching) { searching.search(request) })
+    const resolving = source.Clone()
+    source.Source.SetResolve(fn(request media.PlayRequest) void capture($resolving) { resolving.resolve(request) })
+    const queueing = source.Clone()
+    source.Source.SetEnqueue(fn(request media.PlayRequest) void capture($queueing) { queueing.enqueue(request) })
+    source
+}

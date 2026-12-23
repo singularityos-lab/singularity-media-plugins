@@ -1,0 +1,11 @@
+package singularity.videos_youtube
+
+import singularity.mediaplugins as plugins
+import sinty.mediasources as media
+
+extern c fn ModuleAbi() u32 as sinty_module_abi { 1 }
+
+extern c fn PluginEntry() void as sinty_plugin_register {
+    const plugin = plugins.NewYouTubeSource()
+    media.OfferSource(plugin.Source)
+}

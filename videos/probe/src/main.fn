@@ -1,0 +1,150 @@
+package main
+
+import singularity.mediaplugins as plugins
+import sinty.collections as col
+import sinty.mediasources as media
+import sit
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+@threadlocal
+var waiting bool = false
+
+fn never() concurrent.Cancellation { concurrent.NewCancellationSource().Token() }
+
+fn untilAnswered() void {
+    while waiting { discard sit.Iterate(true) }
+}
+
+fn problemCode(kind media.MediaProblemKind) i32 {
+    match kind {
+        NotFound: 0
+        NeedsAccount: 1
+        NotConfigured: 2
+        AuthFailed: 3
+        Network: 4
+        RateLimited: 5
+        Unsupported: 6
+        Protocol: 7
+        Cancelled: 19
+    }
+}
+
+fn playbackCode(kind media.PlaybackKind) i32 {
+    match kind {
+        Stream: 0
+        Embed: 1
+        Remote: 2
+        External: 3
+    }
+}
+
+fn showProblem(problem media.MediaProblem) void {
+    const area = if problem.Kind == .Cancelled { "g-io-error-quark" } else { "singularity-media-sources-media-error-quark" }
+    print("ERROR " + area + " " + format.I32(problemCode(problem.Kind)) + ": " + problem.Message)
+}
+
+fn orDash(value String) String { if value == "" { "-" } else { text.Copy(value) } }
+
+fn showPlayback(source media.MediaSource, item media.MediaItem, referer bool) void {
+    waiting = true
+    source.Resolve(item, never(), fn(result Result<media.Playback, media.MediaProblem>) void capture(referer) {
+        match result {
+            Ok(playback): {
+                const sent = playback.GetHeader("Referer") else { "" }
+                const ending = if referer { " referer=" + orDash(sent) } else { "" }
+                print("resolve kind=" + format.I32(playbackCode(playback.Kind)) + " uri=" + playback.Uri + ending)
+            }
+            Err(problem): { showProblem(problem) }
+        }
+        waiting = false
+    })
+    untilAnswered()
+}
+
+@threadlocal
+var received Option<media.MediaPage> = .None
+
+fn keep(result Result<media.MediaPage, media.MediaProblem>) void {
+    match result {
+        Ok(page): { received = .Some(page.Clone()) }
+        Err(problem): { showProblem(problem) }
+    }
+    waiting = false
+}
+
+fn takeReceived() Option<media.MediaPage> {
+    untilAnswered()
+    replace received with .None
+}
+
+fn browse(source media.MediaSource, node String) Option<media.MediaPage> {
+    waiting = true
+    source.Browse(node, "", never(), keep)
+    takeReceived()
+}
+
+fn search(source media.MediaSource, words String) Option<media.MediaPage> {
+    waiting = true
+    source.Search(words, media.KindVideo(), "", never(), keep)
+    takeReceived()
+}
+
+fn firstSection(source media.MediaSource) Option<media.MediaPage> {
+    const root = browse(source, "") else { return .None }
+    if root.Items.Len() == 0 return .None
+    browse(source, col.At(root.Items, 0).Id)
+}
+
+fn peerTubePage(source media.MediaSource, what String, words String) Option<media.MediaPage> {
+    if what == "peertube-search" return search(source, words)
+    if what == "peertube-url" return browse(source, plugins.AddressNode() + words)
+    firstSection(source)
+}
+
+fn probePeerTube(host media.MediaHost, what String, words String) void {
+    const plugin = plugins.NewPeerTubeSource()
+    plugin.Source.Start(host)
+    const page = peerTubePage(plugin.Source, what, words) else { return }
+    print("page '" + page.Title + "' total=" + format.I32(page.Total) + " next=" + orDash(page.NextToken) + " items=" + format.I32(page.Items.Len()))
+    var at = 0
+    while at < page.Items.Len() {
+        const item = col.At(page.Items, at)
+        print("  " + item.Id + " | " + item.Title + " | " + item.Subtitle + " | " + item.ImageUrl + " | " + format.I64(item.DurationMs))
+        at += 1
+    }
+    if page.Items.Len() > 0 { showPlayback(plugin.Source, col.At(page.Items, 0), false) }
+}
+
+fn probeYouTube(host media.MediaHost, what String, words String, key String) void {
+    const plugin = plugins.NewYouTubeSource()
+    plugin.SetConfigPaths(texts.NewList())
+    plugin.SetLinks(col.NewVec<media.AccountLink>())
+    plugin.Source.Start(host)
+    if key != "" { host.SetValue("youtube", "api-key", .Some(text.Copy(key))) }
+    const found = if what == "youtube-url" { browse(plugin.Source, plugins.AddressNode() + words) } else { search(plugin.Source, words) }
+    const page = found else { return }
+    print("page '" + page.Title + "' notice='" + page.Notice + "' items=" + format.I32(page.Items.Len()))
+    var at = 0
+    while at < page.Items.Len() {
+        const item = col.At(page.Items, at)
+        print("  " + item.Id + " | " + item.Title + " | " + item.ExternalUrl)
+        at += 1
+    }
+    if page.Items.Len() > 0 { showPlayback(plugin.Source, col.At(page.Items, 0), true) }
+}
+
+fn main(args [String]) i32 {
+    var words = texts.NewList()
+    for word in args { words.Append(text.Copy(word)) }
+    const what = if words.Len() > 1 { words.At(1) } else { "" }
+    const asked = if words.Len() > 2 { words.At(2) } else { "" }
+    const key = if words.Len() > 3 { words.At(3) } else { "" }
+    sit.Init()
+    const host = media.NewAppMediaHost("dev.sinty.videos-live-probe", media.KindVideo(), "Singularity-Videos-Probe/1")
+    if what == "peertube-search" || what == "peertube-browse" || what == "peertube-url" { probePeerTube(host, what, asked) }
+    if what == "youtube-search" || what == "youtube-url" { probeYouTube(host, what, asked, key) }
+    0
+}

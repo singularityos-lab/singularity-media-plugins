@@ -17,20 +17,20 @@ nextcloud_videos_sources = files('nextcloud/nextcloud_videos_source.vala')
 shared_module('videos-youtube', youtube_sources + files('youtube/register.vala'),
   dependencies: video_deps, vala_args: video_args,
   install: true, install_dir: app_plugins_dir / 'videos' / 'youtube')
-configure_file(input: 'youtube/youtube.plugin', output: 'youtube.plugin', copy: true)
-install_data('youtube/youtube.plugin', install_dir: app_plugins_dir / 'videos' / 'youtube')
+configure_file(input: '../../videos/youtube/youtube.plugin', output: 'youtube.plugin', copy: true)
+install_data('../../videos/youtube/youtube.plugin', install_dir: app_plugins_dir / 'videos' / 'youtube')
 
 shared_module('videos-peertube', peertube_sources + files('peertube/register.vala'),
   dependencies: video_deps, vala_args: video_args,
   install: true, install_dir: app_plugins_dir / 'videos' / 'peertube')
-configure_file(input: 'peertube/peertube.plugin', output: 'peertube.plugin', copy: true)
-install_data('peertube/peertube.plugin', install_dir: app_plugins_dir / 'videos' / 'peertube')
+configure_file(input: '../../videos/peertube/peertube.plugin', output: 'peertube.plugin', copy: true)
+install_data('../../videos/peertube/peertube.plugin', install_dir: app_plugins_dir / 'videos' / 'peertube')
 
 shared_module('videos-nextcloud', nextcloud_videos_sources + files('nextcloud/register.vala'),
   dependencies: video_deps, vala_args: video_args,
   install: true, install_dir: app_plugins_dir / 'videos' / 'nextcloud')
-configure_file(input: 'nextcloud/nextcloud-videos.plugin', output: 'nextcloud-videos.plugin', copy: true)
-install_data('nextcloud/nextcloud-videos.plugin', install_dir: app_plugins_dir / 'videos' / 'nextcloud')
+configure_file(input: '../../videos/nextcloud/nextcloud-videos.plugin', output: 'nextcloud-videos.plugin', copy: true)
+install_data('../../videos/nextcloud/nextcloud-videos.plugin', install_dir: app_plugins_dir / 'videos' / 'nextcloud')
 
 subdir('tests')
 

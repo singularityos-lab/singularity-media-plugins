@@ -1,0 +1,499 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.collections as col
+import sinty.mediasources as media
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.net
+import std.text
+import texts
+
+/// A request as the server of the tests got it.
+struct mockRequest {
+    Method String
+    Path String
+    Query col.Map<String>
+    Headers col.Map<String>
+    Body String
+    Base String
+    Folder String
+
+    fn Asked(self, name String) String {
+        const value = col.Get<String>(self.Query, name) else { return "" }
+        value
+    }
+
+    fn Header(self, name String) String {
+        const value = col.Get<String>(self.Headers, name) else { return "" }
+        value
+    }
+
+    /// A value the test left for the server.
+    fn Flag(self, name String) String { mockFlag(self.Folder, name) }
+
+    fn Keep(self, name String, value String) void { writeText(gio.BuildFilename(self.Folder, "flag-" + name), value) }
+
+    fn Bearer(self, token String) bool { self.Header("authorization") == "Bearer " + token }
+}
+
+struct mockReply {
+    Status i32
+    Type String
+    Body String
+    RetryAfter i32
+}
+
+fn mockFlag(folder String, name String) String {
+    const value = readText(gio.BuildFilename(folder, "flag-" + name)) else { return "" }
+    value
+}
+
+fn jsonReply(content String) mockReply { jsonStatus(200, content) }
+
+fn jsonStatus(status i32, content String) mockReply {
+    mockReply { Status = status Type = "application/json" Body = text.Copy(content) RetryAfter = -1 }
+}
+
+fn typedReply(status i32, kind String, content String) mockReply {
+    mockReply { Status = status Type = text.Copy(kind) Body = text.Copy(content) RetryAfter = -1 }
+}
+
+fn emptyReply(status i32) mockReply { typedReply(status, "text/plain", "") }
+
+fn newFolder(name String) String {
+    const folder = gio.BuildFilename(gio.GetTmpDir(), "media-plugins-" + name + "-" + format.I64(gio.GetRealTime()))
+    discard gio.MkdirWithParents(folder, 448)
+    folder
+}
+
+/// A server on this machine that answers like a service.
+struct mockServer {
+    Base String
+    Folder String
+
+    fn Log(self) texts.List {
+        const content = readText(gio.BuildFilename(self.Folder, "log")) else { return texts.NewList() }
+        texts.Split(texts.Trim(content), 10)
+    }
+
+    fn Bodies(self) texts.List {
+        const content = readText(gio.BuildFilename(self.Folder, "bodies")) else { return texts.NewList() }
+        texts.Split(texts.Trim(content), 10)
+    }
+
+    fn LastBody(self) String {
+        const all = self.Bodies()
+        if all.Len() == 0 { "" } else { text.Copy(all.At(all.Len() - 1)) }
+    }
+
+    fn LastLine(self) String {
+        const all = self.Log()
+        if all.Len() == 0 { "" } else { text.Copy(all.At(all.Len() - 1)) }
+    }
+
+    /// The last request that starts so.
+    fn LastOf(self, prefix String) String {
+        const all = self.Log()
+        var at = all.Len() - 1
+        while at >= 0 {
+            if text.StartsWith(all.At(at), prefix) return text.Copy(all.At(at))
+            at -= 1
+        }
+        ""
+    }
+
+    fn Saw(self, prefix String) bool { self.LastOf(prefix) != "" }
+
+    fn Count(self, prefix String) i32 {
+        const all = self.Log()
+        var found = 0
+        var at = 0
+        while at < all.Len() {
+            if text.StartsWith(all.At(at), prefix) { found += 1 }
+            at += 1
+        }
+        found
+    }
+
+    fn Set(self, name String, value String) void { writeText(gio.BuildFilename(self.Folder, "flag-" + name), value) }
+
+    fn Flag(self, name String) String { mockFlag(self.Folder, name) }
+
+    fn Stop(self) void {
+        const request = media.NewWebCall("GET", self.Base + "/stop-the-server", "")
+        discard media.SendWeb(request, never())
+    }
+}
+
+fn never() concurrent.Cancellation { concurrent.NewCancellationSource().Token() }
+
+fn appendLine(path String, line String) void {
+    const before = readText(path) else { "" }
+    writeText(path, before + texts.Replace(texts.Replace(line, "\r", " "), "\n", " ") + "\n")
+}
+
+fn startMock(name String, reply fn(mockRequest) mockReply) mockServer {
+    const folder = newFolder(name)
+    const place = text.Copy(folder)
+    const started = sinty.RunInThread(fn() void capture($place, reply) { serveMock(place, reply) }, fn() void {})
+    expect(started)
+    var port = ""
+    while port == "" {
+        gio.Usleep(5000)
+        port = mockFlag(folder, "port")
+    }
+    mockServer { Base = "http://127.0.0.1:" + port Folder = folder }
+}
+
+fn serveMock(folder String, reply fn(mockRequest) mockReply) void {
+    const opened = net.Listen("127.0.0.1", 0) else { panic("the server of the test did not start") }
+    const port = format.U64(opened.Port)
+    writeText(gio.BuildFilename(folder, "flag-port"), port)
+    var held Option<own net.TcpListener> = .Some($opened)
+    while true {
+        const listener = replace held with .None else { break }
+        const waiting = spawn net.Accept($listener)
+        const accepted = $waiting.wait()
+        const net.AcceptOutcome { Listener as kept Value as value } = accepted
+        const connection = value else { break }
+        if !answerMock($connection, folder, "http://127.0.0.1:" + port, reply) break
+        held = .Some($kept)
+    }
+}
+
+struct mockLine {
+    reader own net.TcpReader
+    line Option<String>
+}
+
+fn mockReadLine($reader own net.TcpReader) mockLine {
+    const reading = spawn net.ReadLine($reader)
+    const done = $reading.wait()
+    const net.ReadLineOutcome { Reader as kept Value as value } = done
+    const line = value else { return mockLine { reader = kept line = .None } }
+    mockLine { reader = kept line = line }
+}
+
+fn mockQuery(raw String) col.Map<String> {
+    var query = col.NewMap<String>()
+    const parts = texts.Split(raw, 38)
+    var at = 0
+    while at < parts.Len() {
+        const pair = texts.Cut(parts.At(at), "=")
+        if pair.Before != "" { query.Set(decoded(pair.Before), decoded(texts.Replace(pair.After, "+", " "))) }
+        at += 1
+    }
+    query
+}
+
+/// Answers one request; false when the server has to end.
+fn answerMock($connection own net.TcpConnection, folder String, base String, reply fn(mockRequest) mockReply) bool {
+    const halves = $connection.Split() else { return true }
+    const net.StreamPair { Reader as input Writer as output } = halves
+    const first = mockReadLine($input)
+    const mockLine { reader as afterFirst line as opening } = first
+    var reader Option<own net.TcpReader> = .Some($afterFirst)
+    const command = opening else { "" }
+    const words = texts.Split(command, 32)
+    if words.Len() < 2 return true
+    var headers = col.NewMap<String>()
+    while true {
+        const current = replace reader with .None else { break }
+        const next = mockReadLine($current)
+        const mockLine { reader as after line as content } = next
+        reader = .Some($after)
+        const line = content else { "" }
+        if line == "" break
+        const pair = texts.Cut(line, ":")
+        headers.Set(texts.Lower(pair.Before), texts.Trim(pair.After))
+    }
+    const wanted = col.Get<String>(headers, "content-length") else { "0" }
+    const size = sinty.TryParseInt64(wanted) else { 0 }
+    var body = ""
+    if size > 0 {
+        const current = replace reader with .None else { return true }
+        const length = u64.From(size) else { 0 }
+        const reading = spawn net.ReadExact($current, length)
+        const done = $reading.wait()
+        const net.ReadOutcome { Reader as after Value as content } = done
+        reader = .Some($after)
+        const sent = content else { "" }
+        body = sent
+    }
+    const target = texts.Cut(words.At(1), "?")
+    const request = mockRequest {
+        Method = text.Copy(words.At(0)) Path = decoded(target.Before) Query = mockQuery(target.After) Headers = headers
+        Body = body Base = text.Copy(base) Folder = text.Copy(folder)
+    }
+    const ending = request.Path == "/stop-the-server"
+    const query = media.WebQuery(request.Query)
+    const answer = if ending { emptyReply(200) } else { reply(request) }
+    if !ending {
+        appendLine(gio.BuildFilename(folder, "log"), request.Method + " " + request.Path + (if query != "" { "?" + query } else { "" }))
+        appendLine(gio.BuildFilename(folder, "bodies"), if request.Body != "" { request.Body } else { "-" })
+    }
+    var written = "HTTP/1.1 " + format.I32(answer.Status) + " Mock\r\nContent-Type: " + answer.Type + "\r\nConnection: close\r\n"
+    if answer.RetryAfter >= 0 { written += "Retry-After: " + format.I32(answer.RetryAfter) + "\r\n" }
+    if answer.Status != 204 { written += "Content-Length: " + format.U64(text.ByteLen(answer.Body)) + "\r\n" }
+    written += "\r\n" + answer.Body
+    const writing = spawn net.WriteAll($output, $written)
+    discard $writing.wait()
+    !ending
+}
+
+struct gathered {
+    page Option<media.MediaPage>
+    playback Option<media.Playback>
+    item Option<media.MediaItem>
+    lyrics Option<media.Lyrics>
+    devices Option<col.Vec<media.RemoteDevice>>
+    problem Option<media.MediaProblem>
+    done bool
+}
+
+@threadlocal
+var answer gathered = gathered {
+    page = .None playback = .None item = .None lyrics = .None devices = .None problem = .None done = false
+}
+
+fn clearAnswer() void {
+    answer.Edit(fn(&kept gathered) void {
+        kept.page = .None
+        kept.playback = .None
+        kept.item = .None
+        kept.lyrics = .None
+        kept.devices = .None
+        kept.problem = .None
+        kept.done = false
+    })
+}
+
+fn refusedWith(problem media.MediaProblem) void {
+    answer.Edit(fn(&kept gathered) void capture(problem) {
+        kept.problem = .Some(problem.Clone())
+        kept.done = true
+    })
+}
+
+fn waitAnswer() void {
+    while !answer.With(fn(kept gathered) bool { kept.done }) { discard sit.Iterate(true) }
+}
+
+/// The kind of the last refusal, or an empty text when there was an answer.
+fn refusal() String {
+    const problem = answer.With(fn(kept gathered) Option<media.MediaProblem> {
+        match kept.problem {
+            Some(found): .Some(found.Clone())
+            None: .None
+        }
+    }) else { return "" }
+    match problem.Kind {
+        NotFound: "missing"
+        NeedsAccount: "account"
+        NotConfigured: "configure"
+        AuthFailed: "refused"
+        Network: "network"
+        RateLimited: "limited"
+        Unsupported: "unsupported"
+        Protocol: "protocol"
+        Cancelled: "cancelled"
+    }
+}
+
+fn refusalText() String {
+    answer.With(fn(kept gathered) String {
+        match kept.problem {
+            Some(found): text.Copy(found.Message)
+            None: ""
+        }
+    })
+}
+
+fn keepPage(result Result<media.MediaPage, media.MediaProblem>) void {
+    match result {
+        Ok(page): {
+            answer.Edit(fn(&kept gathered) void capture(page) {
+                kept.page = .Some(page.Clone())
+                kept.done = true
+            })
+        }
+        Err(problem): { refusedWith(problem) }
+    }
+}
+
+fn takePage() media.MediaPage {
+    waitAnswer()
+    const page = answer.Edit(fn(&kept gathered) Option<media.MediaPage> { replace kept.page with .None })
+    const found = page else { media.NewMediaPage("missing: " + refusalText()) }
+    found
+}
+
+fn browse(source media.MediaSource, node String, token String) media.MediaPage {
+    clearAnswer()
+    source.Browse(node, token, never(), keepPage)
+    takePage()
+}
+
+fn searching(source media.MediaSource, words String, token String) media.MediaPage {
+    clearAnswer()
+    source.Search(words, media.KindAudio() | media.KindVideo(), token, never(), keepPage)
+    takePage()
+}
+
+fn playing(source media.MediaSource, item media.MediaItem) media.Playback {
+    clearAnswer()
+    source.Resolve(item, never(), fn(result Result<media.Playback, media.MediaProblem>) void {
+        match result {
+            Ok(playback): {
+                answer.Edit(fn(&kept gathered) void capture(playback) {
+                    kept.playback = .Some(playback.Clone())
+                    kept.done = true
+                })
+            }
+            Err(problem): { refusedWith(problem) }
+        }
+    })
+    waitAnswer()
+    const playback = answer.Edit(fn(&kept gathered) Option<media.Playback> { replace kept.playback with .None })
+    const found = playback else { media.ExternalPlayback("missing: " + refusalText()) }
+    found
+}
+
+fn heard(result Result<bool, media.MediaProblem>) void {
+    match result {
+        Ok(_): { answer.Edit(fn(&kept gathered) void { kept.done = true }) }
+        Err(problem): { refusedWith(problem) }
+    }
+}
+
+fn startListening(source media.MediaSource, item media.MediaItem) void {
+    clearAnswer()
+    source.NowPlaying(item, never(), heard)
+    waitAnswer()
+}
+
+fn listened(source media.MediaSource, item media.MediaItem, playedMs i64, started i64) void {
+    clearAnswer()
+    source.Listened(item, playedMs, started, never(), heard)
+    waitAnswer()
+}
+
+fn lyricsOf(source media.MediaSource, item media.MediaItem) Option<media.Lyrics> {
+    clearAnswer()
+    source.FetchLyrics(item, never(), fn(result Result<Option<media.Lyrics>, media.MediaProblem>) void {
+        match result {
+            Ok(found): {
+                match found {
+                    Some(lyrics): { answer.Edit(fn(&kept gathered) void capture(lyrics) { kept.lyrics = .Some(lyrics.Clone()) }) }
+                    None: {}
+                }
+                answer.Edit(fn(&kept gathered) void { kept.done = true })
+            }
+            Err(problem): { refusedWith(problem) }
+        }
+    })
+    waitAnswer()
+    answer.Edit(fn(&kept gathered) Option<media.Lyrics> { replace kept.lyrics with .None })
+}
+
+fn enriched(source media.MediaSource, item media.MediaItem) Option<media.MediaItem> {
+    clearAnswer()
+    source.Enrich(item, never(), fn(result Result<Option<media.MediaItem>, media.MediaProblem>) void {
+        match result {
+            Ok(found): {
+                match found {
+                    Some(better): { answer.Edit(fn(&kept gathered) void capture(better) { kept.item = .Some(better.Clone()) }) }
+                    None: {}
+                }
+                answer.Edit(fn(&kept gathered) void { kept.done = true })
+            }
+            Err(problem): { refusedWith(problem) }
+        }
+    })
+    waitAnswer()
+    answer.Edit(fn(&kept gathered) Option<media.MediaItem> { replace kept.item with .None })
+}
+
+/// Gives a command to a remote player and the devices it answers with.
+fn commanded(player media.RemotePlayer, $command media.RemoteCommand) col.Vec<media.RemoteDevice> {
+    clearAnswer()
+    player.Perform($command, fn(result Result<col.Vec<media.RemoteDevice>, media.MediaProblem>) void {
+        match result {
+            Ok(devices): {
+                answer.Edit(fn(&kept gathered) void capture(devices) {
+                    kept.devices = .Some(col.CloneVec(devices))
+                    kept.done = true
+                })
+            }
+            Err(problem): { refusedWith(problem) }
+        }
+    })
+    waitAnswer()
+    const devices = answer.Edit(fn(&kept gathered) Option<col.Vec<media.RemoteDevice>> { replace kept.devices with .None })
+    const found = devices else { col.NewVec<media.RemoteDevice>() }
+    found
+}
+
+@threadlocal
+var prepared bool = false
+
+/// An app for the sources, with its own folders and settings.
+fn testHost(name String, kinds i32) media.MediaHost {
+    const ready = prepared.Edit(fn(&done bool) bool { replace done with true })
+    if !ready {
+        sit.Init()
+        const home = newFolder("home")
+        discard gio.Setenv("XDG_CONFIG_HOME", gio.BuildFilename(home, "config"), true)
+        discard gio.Setenv("XDG_CACHE_HOME", gio.BuildFilename(home, "cache"), true)
+        discard gio.Setenv("GSETTINGS_BACKEND", "memory", true)
+    }
+    media.NewAppMediaHost("dev.sinty.test." + name, kinds, "Singularity-Music-Test/1")
+}
+
+fn testLink(id String, provider String, server String, user String, secret String) media.AccountLink {
+    var link = media.NewAccountLink()
+    link.Id = text.Copy(id)
+    link.Title = user + " on test"
+    link.Provider = text.Copy(provider)
+    link.Server = text.Copy(server)
+    link.Username = text.Copy(user)
+    link.Secret = text.Copy(secret)
+    link
+}
+
+fn oneLink(link media.AccountLink) col.Vec<media.AccountLink> {
+    var links = col.NewVec<media.AccountLink>()
+    links.Push(link.Clone())
+    links
+}
+
+fn noLinks() col.Vec<media.AccountLink> { col.NewVec<media.AccountLink>() }
+
+fn sampleTrack() media.MediaItem {
+    var item = media.NewMediaItem("local", "track:/m/low.ogg", .Track, "Low Tide")
+    item.Artist = "Northfield Quartet"
+    item.Album = "Glass Harbor"
+    item.DurationMs = 200000
+    item.TrackNumber = 1
+    item
+}
+
+/// Reads a sample answer, with the addresses of the services turned into the one of the server.
+fn fixture(name String, base String) String {
+    const folder = gio.GetenvValue("VIDEOS_FIXTURES") else { "../videos/tests/fixtures" }
+    const sample = readText(gio.BuildFilename(folder, name)) else { panic("the sample " + name + " is missing") }
+    var content = sample
+    const hosts = [
+        "https://spectra-prod.us-east-1.linodeobjects.com", "https://spectra.video", "https://framatube.org", "https://tube.tchncs.de",
+        "https://peertube.opencloud.lu", "https://i.ytimg.com"
+    ]
+    var at u64 = 0
+    while at < 6 {
+        content = texts.Replace(content, hosts[at], base)
+        at += 1
+    }
+    content
+}

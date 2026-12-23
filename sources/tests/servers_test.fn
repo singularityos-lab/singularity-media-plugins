@@ -1,0 +1,451 @@
+package singularity.mediaplugins
+
+import sinty.collections as col
+import sinty.mediasources as media
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn starts(value String, prefix String) bool { text.StartsWith(value, prefix) }
+
+fn holds(value String, part String) bool { text.Contains(value, part) }
+
+fn itemAt(page media.MediaPage, at i32) media.MediaItem { col.At(page.Items, at) }
+
+fn isStream(playback media.Playback) bool {
+    match playback.Kind {
+        Stream: true
+        _: false
+    }
+}
+
+fn isExternal(playback media.Playback) bool {
+    match playback.Kind {
+        External: true
+        _: false
+    }
+}
+
+fn isEmbed(playback media.Playback) bool {
+    match playback.Kind {
+        Embed: true
+        _: false
+    }
+}
+
+fn isRemote(playback media.Playback) bool {
+    match playback.Kind {
+        Remote: true
+        _: false
+    }
+}
+
+fn kindIs(item media.MediaItem, name String) bool {
+    const kind = match item.Kind {
+        Track: "track"
+        Album: "album"
+        Artist: "artist"
+        Playlist: "playlist"
+        Folder: "folder"
+        Video: "video"
+        Channel: "channel"
+        _: "other"
+    }
+    kind == name
+}
+
+fn sentHeader(playback media.Playback, name String) String {
+    const value = playback.GetHeader(name) else { return "" }
+    value
+}
+
+fn jellyfinReply(request mockRequest) mockReply {
+    if request.Path == "/Users/AuthenticateByName" {
+        if holds(request.Body, "\"Pw\":\"secret\"") return jsonReply("{\"AccessToken\":\"tok1\",\"User\":{\"Id\":\"u1\",\"Name\":\"Alice\"}}")
+        return emptyReply(401)
+    }
+    if request.Path == "/Users/u1/Views" {
+        if request.Header("x-emby-token") != "tok1" return emptyReply(401)
+        return jsonReply("{\"Items\":[{\"Id\":\"lib-music\",\"Name\":\"Music\",\"CollectionType\":\"music\"},{\"Id\":\"lib-movies\",\"Name\":\"Movies\",\"CollectionType\":\"movies\"}],\"TotalRecordCount\":2}")
+    }
+    if request.Path == "/Users/u1/Items" return jellyfinItems(request)
+    if starts(request.Path, "/Sessions/") {
+        expect(holds(request.Body, "\"ItemId\":\"t1\""))
+        return emptyReply(204)
+    }
+    if request.Path == "/Artists/AlbumArtists" {
+        return jsonReply("{\"Items\":[{\"Id\":\"ar1\",\"Name\":\"Northfield Quartet\",\"Type\":\"MusicArtist\"}],\"TotalRecordCount\":1}")
+    }
+    emptyReply(404)
+}
+
+fn jellyfinItems(request mockRequest) mockReply {
+    if request.Asked("searchTerm") != "" {
+        return jsonReply("{\"Items\":[{\"Id\":\"t2\",\"Name\":\"Lantern Walk\",\"Type\":\"Audio\",\"Artists\":[\"Northfield Quartet\"],\"Album\":\"Glass Harbor\",\"RunTimeTicks\":270000000}],\"TotalRecordCount\":1}")
+    }
+    if request.Asked("IncludeItemTypes") == "MusicAlbum" {
+        const start = request.Asked("StartIndex")
+        if start != "" && start != "0" {
+            return jsonReply("{\"Items\":[{\"Id\":\"al60\",\"Name\":\"Album 60\",\"Type\":\"MusicAlbum\",\"AlbumArtist\":\"Band\"}],\"TotalRecordCount\":61}")
+        }
+        var listed = ""
+        var at = 0
+        while at < 60 {
+            const number = format.I32(at)
+            if at > 0 { listed += "," }
+            listed += texts.Replace("{\"Id\":\"al#\",\"Name\":\"Album #\",\"Type\":\"MusicAlbum\",\"AlbumArtist\":\"Band\",\"ProductionYear\":2020,\"ImageTags\":{\"Primary\":\"tag#\"}}", "#", number)
+            at += 1
+        }
+        return jsonReply("{\"Items\":[" + listed + "],\"TotalRecordCount\":61}")
+    }
+    if request.Asked("ParentId") == "al1" {
+        return jsonReply("{\"Items\":[{\"Id\":\"t1\",\"Name\":\"Low Tide\",\"Type\":\"Audio\",\"Artists\":[\"Northfield Quartet\"],\"Album\":\"Glass Harbor\",\"IndexNumber\":1,\"RunTimeTicks\":2000000000,\"AlbumId\":\"al1\",\"AlbumPrimaryImageTag\":\"x\"}],\"TotalRecordCount\":1}")
+    }
+    jsonReply("{\"Items\":[],\"TotalRecordCount\":0}")
+}
+
+test "jellyfin shows its music, plays it and reports what was heard" {
+    const server = startMock("jellyfin", jellyfinReply)
+    const host = testHost("jellyfin", media.KindAudio())
+    const source = NewJellyfinSource()
+    source.Source.Start(host)
+    source.SetLinks(noLinks())
+    expect(!source.Source.IsAvailable())
+    const empty = browse(source.Source, "", "")
+    expect(empty.Items.Len() == 0 && empty.ActionUri == "settings:accounts")
+    var link = testLink("acc1", "jellyfin", server.Base, "alice", "secret")
+    link.SetEndpoint("jellyfin", server.Base + "/")
+    source.SetLinks(oneLink(link))
+    expect(source.Source.IsAvailable())
+    const root = browse(source.Source, "", "")
+    expect(root.Items.Len() == 2)
+    expect(itemAt(root, 0).Title == "Music" && itemAt(root, 0).Browsable)
+    expect(itemAt(root, 1).Title == "Playlists")
+    const library = browse(source.Source, itemAt(root, 0).Id, "")
+    expect(library.Items.Len() == 3)
+    const albums = browse(source.Source, itemAt(library, 0).Id, "")
+    expect(albums.Items.Len() == 60 && albums.Total == 61 && albums.NextToken == "60")
+    const first = itemAt(albums, 0)
+    expect(kindIs(first, "album") && holds(first.ImageUrl, "/Items/al0/Images/Primary") && first.Subtitle == "Band, 2020")
+    const rest = browse(source.Source, itemAt(library, 0).Id, albums.NextToken)
+    expect(rest.Items.Len() == 1 && rest.NextToken == "")
+    const tracks = browse(source.Source, itemAt(albums, 1).Id, "")
+    expect(tracks.Items.Len() == 1 && tracks.Title == "Glass Harbor")
+    const track = itemAt(tracks, 0)
+    expect(track.Playable && track.DurationMs == 200000 && track.Artist == "Northfield Quartet" && holds(track.ImageUrl, "/Items/al1/"))
+    const playback = playing(source.Source, track)
+    expect(isStream(playback) && starts(playback.Uri, server.Base + "/Audio/t1/stream?") && holds(playback.Uri, "api_key=tok1"))
+    const artists = browse(source.Source, itemAt(library, 1).Id, "")
+    expect(artists.Items.Len() == 1 && kindIs(itemAt(artists, 0), "artist"))
+    startListening(source.Source, track)
+    listened(source.Source, track, 200000, 1700000000)
+    expect(server.Saw("POST /Sessions/Playing") && server.Saw("POST /Sessions/Playing/Stopped"))
+    const found = searching(source.Source, "lantern", "")
+    expect(found.Items.Len() == 1 && itemAt(found, 0).Title == "Lantern Walk")
+    source.SetLinks(oneLink(testLink("acc2", "jellyfin", server.Base, "alice", "wrong")))
+    discard browse(source.Source, "", "")
+    expect(refusal() == "refused")
+    source.Source.Stop()
+    source.Source.Start(testHost("jellyfin-video", media.KindVideo()))
+    source.SetLinks(oneLink(link))
+    const videos = browse(source.Source, "", "")
+    expect(videos.Items.Len() == 2 && itemAt(videos, 0).Title == "Movies")
+    server.Stop()
+}
+
+fn moviesReply(request mockRequest) mockReply {
+    if request.Path == "/Users/AuthenticateByName" return jsonReply("{\"AccessToken\":\"tok\",\"User\":{\"Id\":\"u1\"}}")
+    if request.Path == "/Users/u1/Views" {
+        return jsonReply("{\"Items\":[{\"Id\":\"lib-music\",\"Name\":\"Music\",\"CollectionType\":\"music\"},{\"Id\":\"lib-movies\",\"Name\":\"Movies\",\"CollectionType\":\"movies\"}],\"TotalRecordCount\":2}")
+    }
+    if request.Path == "/Users/u1/Items" {
+        expect(request.Asked("ParentId") == "lib-movies")
+        return jsonReply("{\"Items\":[{\"Id\":\"mv1\",\"Name\":\"Sintel\",\"Type\":\"Movie\",\"ProductionYear\":2010,\"RunTimeTicks\":8880000000,\"ImageTags\":{\"Primary\":\"p\"}}],\"TotalRecordCount\":1}")
+    }
+    emptyReply(404)
+}
+
+test "jellyfin shows only videos to an app of videos" {
+    const server = startMock("movies", moviesReply)
+    const source = NewJellyfinSource()
+    source.Source.Start(testHost("movies", media.KindVideo()))
+    source.SetLinks(oneLink(testLink("jf1", "jellyfin", server.Base, "alice", "secret")))
+    const root = browse(source.Source, "", "")
+    expect(root.Items.Len() >= 1 && itemAt(root, 0).Title == "Movies")
+    root.Items.Each(fn(at i32, item media.MediaItem) void {
+        discard at
+        expect(item.Title != "Music")
+    })
+    const library = browse(source.Source, itemAt(root, 0).Id, "")
+    expect(library.Items.Len() == 1 && kindIs(itemAt(library, 0), "video") && itemAt(library, 0).DurationMs == 888000)
+    const playback = playing(source.Source, itemAt(library, 0))
+    expect(isStream(playback) && starts(playback.Uri, server.Base + "/Videos/mv1/stream?") && holds(playback.Uri, "api_key=tok"))
+    server.Stop()
+}
+
+fn subsonicAnswer(request mockRequest, body String) mockReply {
+    const token = gio.ComputeChecksumForString(.Md5, "pw" + request.Asked("s"))
+    if request.Asked("u") != "alice" || request.Asked("t") != token || request.Asked("f") != "json" {
+        return jsonReply("{\"subsonic-response\":{\"status\":\"failed\",\"version\":\"1.16.1\",\"error\":{\"code\":40,\"message\":\"Wrong username or password\"}}}")
+    }
+    jsonReply("{\"subsonic-response\":{\"status\":\"ok\",\"version\":\"1.16.1\"," + body + "}}")
+}
+
+fn subsonicReply(request mockRequest) mockReply {
+    if request.Path == "/rest/getAlbumList2" {
+        const asked = request.Asked("offset")
+        const first = asked == "" || asked == "0"
+        const count = if first { 60 } else { 3 }
+        const before = if first { 0 } else { 60 }
+        var listed = ""
+        var at = 0
+        while at < count {
+            if at > 0 { listed += "," }
+            listed += texts.Replace("{\"id\":\"al#\",\"name\":\"Album #\",\"artist\":\"Band\",\"year\":2019,\"coverArt\":\"al-#\"}", "#", format.I32(before + at))
+            at += 1
+        }
+        return subsonicAnswer(request, "\"albumList2\":{\"album\":[" + listed + "]}")
+    }
+    if request.Path == "/rest/getAlbum" {
+        return subsonicAnswer(request, "\"album\":{\"id\":\"al1\",\"name\":\"Glass Harbor\",\"song\":[{\"id\":\"s1\",\"title\":\"Low Tide\",\"artist\":\"Northfield Quartet\",\"album\":\"Glass Harbor\",\"track\":1,\"duration\":200,\"coverArt\":\"al-1\"},{\"id\":\"s2\",\"title\":\"Lantern Walk\",\"artist\":\"Northfield Quartet\",\"album\":\"Glass Harbor\",\"track\":2,\"duration\":210}]}")
+    }
+    if request.Path == "/rest/getArtists" {
+        return subsonicAnswer(request, "\"artists\":{\"index\":[{\"name\":\"N\",\"artist\":[{\"id\":\"ar1\",\"name\":\"Northfield Quartet\",\"albumCount\":2}]},{\"name\":\"T\",\"artist\":[{\"id\":\"ar2\",\"name\":\"The Lattice\",\"albumCount\":1}]}]}")
+    }
+    if request.Path == "/rest/search3" {
+        return subsonicAnswer(request, "\"searchResult3\":{\"artist\":[{\"id\":\"ar1\",\"name\":\"Northfield Quartet\"}],\"song\":[{\"id\":\"s2\",\"title\":\"Lantern Walk\",\"artist\":\"Northfield Quartet\",\"duration\":210}]}")
+    }
+    if request.Path == "/rest/getPlaylists" return subsonicAnswer(request, "\"playlists\":{\"playlist\":[{\"id\":\"p1\",\"name\":\"Morning\",\"songCount\":12}]}")
+    if request.Path == "/rest/scrobble" return subsonicAnswer(request, "\"x\":1")
+    emptyReply(404)
+}
+
+test "subsonic shows its music, plays it and scrobbles" {
+    const server = startMock("subsonic", subsonicReply)
+    const source = NewSubsonicSource()
+    source.Source.Start(testHost("subsonic", media.KindAudio()))
+    source.SetLinks(oneLink(testLink("nd", "subsonic", server.Base, "alice", "pw")))
+    const root = browse(source.Source, "", "")
+    expect(root.Items.Len() == 5)
+    const albums = browse(source.Source, itemAt(root, 0).Id, "")
+    expect(albums.Items.Len() == 60 && albums.NextToken == "60")
+    expect(holds(itemAt(albums, 1).ImageUrl, "/rest/getCoverArt?") && itemAt(albums, 1).Subtitle == "Band, 2019")
+    const more = browse(source.Source, itemAt(root, 0).Id, albums.NextToken)
+    expect(more.Items.Len() == 3 && more.NextToken == "")
+    const songs = browse(source.Source, itemAt(albums, 1).Id, "")
+    expect(songs.Items.Len() == 2 && songs.Title == "Glass Harbor" && itemAt(songs, 0).DurationMs == 200000)
+    const playback = playing(source.Source, itemAt(songs, 0))
+    expect(isStream(playback) && starts(playback.Uri, server.Base + "/rest/stream?") && holds(playback.Uri, "id=s1"))
+    const artists = browse(source.Source, itemAt(root, 1).Id, "")
+    expect(artists.Items.Len() == 2 && itemAt(artists, 1).Title == "The Lattice")
+    const lists = browse(source.Source, itemAt(root, 2).Id, "")
+    expect(lists.Items.Len() == 1 && kindIs(itemAt(lists, 0), "playlist"))
+    const found = searching(source.Source, "lantern", "")
+    expect(found.Items.Len() == 2 && itemAt(found, 1).Title == "Lantern Walk")
+    listened(source.Source, itemAt(songs, 0), 200000, 1700000000)
+    expect(server.Saw("GET /rest/scrobble"))
+    source.SetLinks(oneLink(testLink("nd2", "subsonic", server.Base, "alice", "bad")))
+    const refused = browse(source.Source, "", "")
+    discard browse(source.Source, itemAt(refused, 0).Id, "")
+    expect(refusal() == "refused")
+    server.Stop()
+}
+
+fn davEntryText(address String, folder bool, contentType String) String {
+    const kind = if folder { "<d:collection/>" } else { "" }
+    const described = if contentType != "" { "<d:getcontenttype>" + contentType + "</d:getcontenttype>" } else { "" }
+    "<d:response><d:href>" + address + "</d:href><d:propstat><d:prop><d:resourcetype>" + kind + "</d:resourcetype>" + described +
+        "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+}
+
+fn davReply(entries String) mockReply {
+    typedReply(207, "application/xml", "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">" + entries + "</d:multistatus>")
+}
+
+fn musicAuthorization() String { "Basic " + "YWxpY2U6YXBwcHc=" }
+
+fn nextcloudReply(request mockRequest) mockReply {
+    const home = "/remote.php/dav/files/alice/"
+    if !starts(request.Path, home) return emptyReply(404)
+    if request.Header("authorization") != musicAuthorization() return emptyReply(401)
+    if request.Method == "GET" return typedReply(200, "audio/ogg", "OggS")
+    if request.Path == home + "Music/" {
+        return davReply(davEntryText(home + "Music/", true, "") + davEntryText(home + "Music/Glass%20Harbor/", true, "") +
+            davEntryText(home + "Music/02%20Lantern%20Walk.mp3", false, "audio/mpeg") + davEntryText(home + "Music/notes.txt", false, "text/plain") +
+            davEntryText(home + "Music/.hidden", true, ""))
+    }
+    if request.Path == home + "Music/Glass Harbor/" {
+        return davReply(davEntryText(home + "Music/Glass%20Harbor/", true, "") +
+            davEntryText(home + "Music/Glass%20Harbor/01%20Low%20Tide.ogg", false, "application/octet-stream") +
+            davEntryText(home + "Music/Glass%20Harbor/cover.jpg", false, "image/jpeg"))
+    }
+    emptyReply(404)
+}
+
+test "nextcloud shows the music of a folder" {
+    const server = startMock("nextcloud", nextcloudReply)
+    const host = testHost("nextcloud", media.KindAudio())
+    const source = NewNextcloudMusicSource()
+    source.Source.Start(host)
+    var link = testLink("nc", "nextcloud", server.Base, "alice", "apppw")
+    link.SetEndpoint("webdav", server.Base + "/remote.php/dav/files/alice/")
+    source.SetLinks(oneLink(link))
+    const root = browse(source.Source, "", "")
+    expect(root.Title == "Music" && root.Items.Len() == 2)
+    expect(kindIs(itemAt(root, 0), "folder") && itemAt(root, 0).Title == "Glass Harbor")
+    expect(kindIs(itemAt(root, 1), "track") && itemAt(root, 1).Title == "Lantern Walk")
+    const album = browse(source.Source, itemAt(root, 0).Id, "")
+    expect(album.Items.Len() == 1 && itemAt(album, 0).Title == "Low Tide" && album.Title == "Glass Harbor")
+    const playback = playing(source.Source, itemAt(album, 0))
+    expect(isStream(playback) && playback.Uri == server.Base + "/remote.php/dav/files/alice/Music/Glass%20Harbor/01%20Low%20Tide.ogg")
+    expect(sentHeader(playback, "Authorization") == musicAuthorization())
+    const found = searching(source.Source, "tide", "")
+    expect(found.Items.Len() == 1 && itemAt(found, 0).Title == "Low Tide")
+    host.SetValue(NextcloudMusicId(), "folder-nc", .Some("Missing"))
+    discard browse(source.Source, "", "")
+    expect(refusal() == "missing")
+    server.Stop()
+}
+
+fn nextcloudVideosReply(request mockRequest) mockReply {
+    const home = "/remote.php/dav/files/alice/Videos/"
+    if request.Path != home return emptyReply(404)
+    expect(request.Method == "PROPFIND" && request.Header("authorization") != "")
+    davReply(davEntryText(home, true, "") + davEntryText(home + "Holidays/", true, "") + davEntryText(home + "Beach%20Day.mp4", false, "video/mp4") +
+        davEntryText(home + "notes.txt", false, "text/plain") + davEntryText(home + "clip.MKV", false, ""))
+}
+
+test "nextcloud shows the videos of a folder" {
+    const server = startMock("nextcloud-videos", nextcloudVideosReply)
+    const source = NewNextcloudVideosSource()
+    source.Source.Start(testHost("nextcloud-videos", media.KindVideo()))
+    source.SetLinks(noLinks())
+    const empty = browse(source.Source, "", "")
+    expect(empty.Items.Len() == 0 && empty.ActionUri == "settings:accounts")
+    source.SetLinks(oneLink(testLink("nc1", "nextcloud", server.Base, "alice", "pw")))
+    const root = browse(source.Source, "", "")
+    expect(root.Items.Len() == 3)
+    expect(kindIs(itemAt(root, 0), "folder") && itemAt(root, 0).Title == "Holidays")
+    expect(kindIs(itemAt(root, 1), "video") && itemAt(root, 1).Title == "Beach Day")
+    expect(itemAt(root, 2).Title == "clip")
+    const playback = playing(source.Source, itemAt(root, 1))
+    expect(playback.Uri == server.Base + "/remote.php/dav/files/alice/Videos/Beach%20Day.mp4")
+    expect(starts(sentHeader(playback, "Authorization"), "Basic "))
+    server.Stop()
+}
+
+fn soapReply(name String, content String, returned i32, total i32) mockReply {
+    const didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">" +
+        content + "</DIDL-Lite>"
+    const escaped = texts.Replace(texts.Replace(texts.Replace(texts.Replace(didl, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"), "\"", "&quot;")
+    typedReply(200, "text/xml", "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:" + name +
+        "Response xmlns:u=\"urn:schemas-upnp-org:service:ContentDirectory:1\"><Result>" + escaped + "</Result><NumberReturned>" +
+        format.I32(returned) + "</NumberReturned><TotalMatches>" + format.I32(total) + "</TotalMatches><UpdateID>1</UpdateID></u:" + name +
+        "Response></s:Body></s:Envelope>")
+}
+
+fn mediaBoxText() String {
+    "<?xml version=\"1.0\"?>\n" +
+        "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">\n" +
+        "  <specVersion><major>1</major><minor>0</minor></specVersion>\n" +
+        "  <device>\n" +
+        "    <deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>\n" +
+        "    <friendlyName>Living Room NAS</friendlyName>\n" +
+        "    <UDN>uuid:nas-1</UDN>\n" +
+        "    <iconList><icon><mimetype>image/png</mimetype><url>/icon.png</url></icon></iconList>\n" +
+        "    <serviceList>\n" +
+        "      <service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/cm</controlURL></service>\n" +
+        "      <service><serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType><controlURL>/cd/control</controlURL></service>\n" +
+        "    </serviceList>\n" +
+        "  </device>\n" +
+        "</root>"
+}
+
+fn dlnaReply(request mockRequest) mockReply {
+    if request.Path == "/desc.xml" return typedReply(200, "text/xml", mediaBoxText())
+    if request.Path != "/cd/control" return emptyReply(404)
+    if holds(request.Header("soapaction"), "#Search") {
+        expect(holds(request.Body, "dc:title contains &quot;walk&quot;"))
+        return soapReply("Search", texts.Replace("<item id=\"t2\" parentID=\"a1\"><dc:title>Lantern Walk</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo=\"http-get:*:audio/ogg:*\">@BASE@/media/t2.ogg</res></item>", "@BASE@", request.Base), 1, 1)
+    }
+    if holds(request.Body, "<ObjectID>0</ObjectID>") {
+        return soapReply("Browse", "<container id=\"music\" parentID=\"0\" childCount=\"2\"><dc:title>Music</dc:title><upnp:class>object.container.storageFolder</upnp:class></container><container id=\"video\" parentID=\"0\"><dc:title>Video</dc:title><upnp:class>object.container.storageFolder</upnp:class></container>", 2, 2)
+    }
+    if !holds(request.Body, "<ObjectID>music</ObjectID>") return emptyReply(500)
+    if holds(request.Body, "<StartingIndex>2</StartingIndex>") {
+        return soapReply("Browse", texts.Replace("<item id=\"v1\" parentID=\"music\"><dc:title>Clip</dc:title><upnp:class>object.item.videoItem</upnp:class><res>@BASE@/media/v1.mp4</res></item>", "@BASE@", request.Base), 1, 3)
+    }
+    soapReply("Browse", texts.Replace("<container id=\"a1\" parentID=\"music\" childCount=\"4\"><dc:title>Glass Harbor</dc:title><upnp:class>object.container.album.musicAlbum</upnp:class><upnp:albumArtURI>@BASE@/art/a1.jpg</upnp:albumArtURI></container><item id=\"t1\" parentID=\"music\"><dc:title>Low Tide</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><upnp:artist>Northfield Quartet</upnp:artist><upnp:album>Glass Harbor</upnp:album><upnp:originalTrackNumber>1</upnp:originalTrackNumber><res protocolInfo=\"http-get:*:audio/ogg:*\" duration=\"0:03:20.500\">@BASE@/media/t1.ogg</res></item>", "@BASE@", request.Base), 2, 3)
+}
+
+fn discover(source DlnaSource) void {
+    clearAnswer()
+    source.Discover(fn() void { answer.Edit(fn(&kept gathered) void { kept.done = true }) })
+    waitAnswer()
+}
+
+test "media servers of the network show their music" {
+    const found = ParseSsdp("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: http://10.0.0.2:8200/rootDesc.xml\r\nST: urn:schemas-upnp-org:service:ContentDirectory:1\r\n\r\n")
+    expect(found.Len() == 1 && found.At(0) == "http://10.0.0.2:8200/rootDesc.xml")
+    expect(ParseUpnpDuration("1:02:03.250") == 3723250)
+    const server = startMock("dlna", dlnaReply)
+    const source = NewDlnaSource()
+    var locations = texts.NewList()
+    locations.Append(server.Base + "/desc.xml")
+    source.SetLocations(locations, false)
+    source.Source.Start(testHost("dlna", media.KindAudio()))
+    discover(source)
+    expect(source.Source.IsAvailable())
+    const root = browse(source.Source, "", "")
+    expect(root.Title == "Living Room NAS" && root.Items.Len() == 2)
+    const music = browse(source.Source, itemAt(root, 0).Id, "")
+    expect(music.Items.Len() == 2 && music.Total == 3 && music.NextToken == "2")
+    expect(kindIs(itemAt(music, 0), "album") && itemAt(music, 0).ImageUrl == server.Base + "/art/a1.jpg")
+    const track = itemAt(music, 1)
+    expect(kindIs(track, "track") && track.Artist == "Northfield Quartet" && track.DurationMs == 200500 && track.TrackNumber == 1)
+    const more = browse(source.Source, itemAt(root, 0).Id, music.NextToken)
+    expect(more.Items.Len() == 0 && more.NextToken == "")
+    expect(playing(source.Source, track).Uri == server.Base + "/media/t1.ogg")
+    const walk = searching(source.Source, "walk", "")
+    expect(walk.Items.Len() == 1 && itemAt(walk, 0).Title == "Lantern Walk")
+    source.Source.Stop()
+    source.Source.Start(testHost("dlna-video", media.KindVideo()))
+    discover(source)
+    const videos = browse(source.Source, itemAt(root, 0).Id, "2")
+    expect(videos.Items.Len() == 1 && kindIs(itemAt(videos, 0), "video"))
+    server.Stop()
+}
+
+fn videoBoxReply(request mockRequest) mockReply {
+    if request.Path == "/desc.xml" {
+        return typedReply(200, "text/xml", "<?xml version=\"1.0\"?>\n" +
+        "<root xmlns=\"urn:schemas-upnp-org:device-1-0\"><specVersion><major>1</major><minor>0</minor></specVersion>\n" +
+        "<device><deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType><friendlyName>Test Media Box</friendlyName><UDN>uuid:box-1</UDN>\n" +
+        "<serviceList><service><serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType><controlURL>/cd</controlURL></service></serviceList></device></root>")
+    }
+    if request.Path != "/cd" return emptyReply(404)
+    soapReply("Browse", texts.Replace("<item id=\"a\" parentID=\"0\"><dc:title>Song</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><res>@BASE@/a.ogg</res></item><item id=\"v\" parentID=\"0\"><dc:title>Home Movie</dc:title><upnp:class>object.item.videoItem.movie</upnp:class><res duration=\"0:01:30.000\" protocolInfo=\"http-get:*:video/mp4:*\">@BASE@/v.mp4</res></item>", "@BASE@", request.Base), 2, 2)
+}
+
+test "media servers show only videos to an app of videos" {
+    const server = startMock("dlna-box", videoBoxReply)
+    const source = NewDlnaSource()
+    var locations = texts.NewList()
+    locations.Append(server.Base + "/desc.xml")
+    source.SetLocations(locations, false)
+    source.Source.Start(testHost("dlna-box", media.KindVideo()))
+    discover(source)
+    const root = browse(source.Source, "", "")
+    var at = -1
+    root.Items.Each(fn(place i32, item media.MediaItem) void capture(&at) {
+        expect(!kindIs(item, "track"))
+        if kindIs(item, "video") { at = place }
+    })
+    expect(at >= 0)
+    const movie = itemAt(root, at)
+    expect(movie.Title == "Home Movie" && movie.DurationMs == 90000)
+    const playback = playing(source.Source, movie)
+    expect(isStream(playback) && playback.Uri == server.Base + "/v.mp4")
+    server.Stop()
+}

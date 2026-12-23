@@ -1,0 +1,1086 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sinty.mediasources as media
+import sinty.webview as webview
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+fn YouTubeId() String { "youtube" }
+
+/// What a search takes from the daily units.
+fn YouTubeSearchCost() i32 { 100 }
+
+/// How many units a key has for a day.
+fn YouTubeDailyUnits() i32 { 10000 }
+
+fn searchLife() i64 { 86400 }
+
+fn listLife() i64 { 900 }
+
+fn detailLife() i64 { 2592000 }
+
+/// Who asks YouTube: an account, or the key of the person.
+struct youTubeCaller implements col.Cloner<youTubeCaller> {
+    link Option<media.AccountLink>
+
+    fn Clone(self) youTubeCaller { youTubeCaller { link = cells.Kept<media.AccountLink>(self.link) } }
+
+    fn id(self) String { cells.Peek<media.AccountLink, String>(self.link, "key", fn(link media.AccountLink) String { text.Copy(link.Id) }) }
+}
+
+/// A question to YouTube and who waits for it.
+struct youTubeCall {
+    caller youTubeCaller
+    method String
+    query col.Map<String>
+    cost i32
+    life i64
+    stop concurrent.Cancellation
+    failed sinty.Callback<media.MediaProblem>
+    next reader
+
+    fn Clone(self) youTubeCall {
+        youTubeCall {
+            caller = self.caller.Clone() method = text.Copy(self.method) query = col.CloneMap(self.query) cost = self.cost life = self.life
+            stop = self.stop.Clone() failed = self.failed.Clone() next = self.next.Clone()
+        }
+    }
+
+    fn key(self) String { self.caller.id() + "|" + self.method + "?" + media.WebQuery(self.query) }
+}
+
+struct youTubeState {
+    configs Option<texts.List>
+}
+
+/// The videos of YouTube, played in its own player.
+struct YouTubeSource implements col.Cloner<YouTubeSource> {
+    Source media.MediaSource
+    base accountBase
+    state cells.Cell<youTubeState>
+
+    fn Clone(self) YouTubeSource { YouTubeSource { Source = self.Source.Clone() base = self.base.Clone() state = self.state.Clone() } }
+
+    /// Uses these accounts in place of the ones of the desktop.
+    fn SetLinks(self, links col.Vec<media.AccountLink>) void { self.base.setLinks(links) }
+
+    /// Looks for the key in these files only.
+    fn SetConfigPaths(self, paths texts.List) void {
+        self.state.Edit(fn(&state youTubeState) void capture(paths) { state.configs = .Some(sliceOf(paths, 0, paths.Len())) })
+    }
+
+    fn start(self, host media.MediaHost) void {
+        const source = self.Source.Clone()
+        self.base.start(host, fn() void capture($source) { source.Changed() })
+    }
+
+    fn links(self) col.Vec<media.AccountLink> { self.base.links(.Videos) }
+
+    fn value(self, key String) String {
+        const host = self.base.host() else { return "" }
+        const kept = host.GetValue(YouTubeId(), key) else { return "" }
+        kept
+    }
+
+    fn keep(self, key String, value Option<String>) void {
+        const host = self.base.host() else { return }
+        host.SetValue(YouTubeId(), key, value)
+    }
+
+    /// The key of the person, from the settings or from the files of the system.
+    fn ApiKey(self) String {
+        const chosen = texts.Trim(self.value("api-key"))
+        if chosen != "" return chosen
+        const paths = cells.Read<youTubeState, texts.List>(self.state, fn(state youTubeState) texts.List {
+            match state.configs {
+                Some(given): sliceOf(given, 0, given.Len())
+                None: YouTubeConfigPaths()
+            }
+        })
+        var at = 0
+        while at < paths.Len() {
+            const key = YouTubeKeyFrom(paths.At(at))
+            if key != "" return key
+            at += 1
+        }
+        ""
+    }
+
+    fn available(self) bool { self.links().Len() > 0 || self.ApiKey() != "" }
+
+    fn apiBase(self, caller youTubeCaller) String {
+        const usual = "https://www.googleapis.com/youtube/v3/"
+        const chosen = self.value("api-base")
+        const base = if chosen != "" {
+            chosen
+        } else {
+            cells.Peek<media.AccountLink, String>(caller.link, usual, fn(link media.AccountLink) String { link.Endpoint("youtube", "https://www.googleapis.com/youtube/v3/") })
+        }
+        if text.EndsWith(base, "/") { base } else { base + "/" }
+    }
+
+    /// The site the player says it runs on.
+    fn Origin(self) String {
+        const chosen = self.value("origin")
+        if chosen != "" { media.TrimSlash(chosen) } else { "https://videos.sinty.dev" }
+    }
+
+    /// The units spent today.
+    fn UnitsUsed(self) i32 { smallCount(self.value("units-" + todayName()), 0) }
+
+    fn spend(self, units i32) void {
+        const today = todayName()
+        self.keep("units-" + today, .Some(format.I32(self.UnitsUsed() + units)))
+        const last = self.value("units-day")
+        if last != "" && last != today { self.keep("units-" + last, .None) }
+        self.keep("units-day", .Some(today))
+    }
+
+    fn cacheFile(self, what String) String {
+        const host = self.base.host() else { return "" }
+        gio.BuildFilename(host.CacheFolder(YouTubeId()), gio.ComputeChecksumForString(.Sha256, what) + ".json")
+    }
+
+    fn cached(self, what String, life i64) Option<String> {
+        const path = self.cacheFile(what)
+        if path == "" return .None
+        const stamp = sinty.ReadFileStamp(path) else { return .None }
+        if gio.GetRealTime() / 1000000 - stamp.Seconds > life return .None
+        readText(path)
+    }
+
+    /// Asks YouTube, or takes the answer kept from before.
+    fn ask(
+        self,
+        caller youTubeCaller,
+        method String,
+        query col.Map<String>,
+        cost i32,
+        life i64,
+        stop concurrent.Cancellation,
+        failed sinty.Callback<media.MediaProblem>,
+        $use fn(&json.Members) void
+    ) void {
+        const call = youTubeCall {
+            caller = caller.Clone() method = text.Copy(method) query = col.CloneMap(query) cost = cost life = life stop = stop.Clone()
+            failed = failed.Clone() next = newReader($use)
+        }
+        const hit = self.cached(call.key(), life)
+        match hit {
+            Some(content): {
+                readYouTube(call, content)
+                return
+            }
+            None: {}
+        }
+        match caller.link {
+            Some(link): { self.askWithAccount(link, call) }
+            None: {
+                const key = self.ApiKey()
+                if key == "" {
+                    call.failed.Call(media.NewProblem(.NotConfigured, youTubeReason()))
+                    return
+                }
+                var keyed = col.CloneMap(call.query)
+                keyed.Set("key", key)
+                self.send(call, media.WebQuery(keyed), "")
+            }
+        }
+    }
+
+    fn askWithAccount(self, link media.AccountLink, call youTubeCall) void {
+        const source = self.Clone()
+        const sent = call.Clone()
+        link.Credentials(.Videos, false, fn(answer Result<sinty.AccountsCredentials, media.MediaProblem>) void capture($source, $sent) {
+            match answer {
+                Ok(credentials): {
+                    const header = credentials.AuthorizationHeader() else {
+                        sent.failed.Call(media.NewProblem(.AuthFailed, tr("This Google sign-in cannot be used for YouTube")))
+                        return
+                    }
+                    source.send(sent, media.WebQuery(sent.query), header)
+                }
+                Err(problem): { sent.failed.Call(problem) }
+            }
+        })
+    }
+
+    fn send(self, call youTubeCall, query String, authorization String) void {
+        var request = media.NewWebCall("GET", self.apiBase(call.caller) + call.method + "?" + query, self.base.agent())
+        if authorization != "" { request.SetHeader("Authorization", authorization) }
+        const source = self.Clone()
+        const sent = call.Clone()
+        media.RequestWeb(request, call.stop, fn(reply Result<media.WebReply, media.MediaProblem>) void capture($source, $sent) {
+            match reply {
+                Ok(answer): { source.receive(sent, answer) }
+                Err(problem): { sent.failed.Call(problem) }
+            }
+        })
+    }
+
+    fn receive(self, call youTubeCall, reply media.WebReply) void {
+        self.spend(call.cost)
+        if reply.Status < 200 || reply.Status >= 300 {
+            self.refuse(call, reply)
+            return
+        }
+        if call.life > 0 {
+            const path = self.cacheFile(call.key())
+            if path != "" { writeText(path, reply.Body) }
+        }
+        readYouTube(call, reply.Body)
+    }
+
+    fn refuse(self, call youTubeCall, reply media.WebReply) void {
+        const problem = YouTubeProblem(ReadYouTubeError(reply.Status, reply.Body), call.caller.link.IsSome())
+        const signIn = match problem.Kind {
+            AuthFailed: true
+            NeedsAccount: true
+            _: false
+        }
+        if signIn && reply.Status == 401 {
+            match call.caller.link {
+                Some(link): {
+                    const failed = call.failed.Clone()
+                    link.ReportProblem(.Videos, fn() void capture($failed, $problem) { failed.Call(problem) })
+                    return
+                }
+                None: {}
+            }
+        }
+        call.failed.Call(problem)
+    }
+
+    /// Fills in how long the videos of a page are and whether they play outside YouTube, then gives the page.
+    fn addDurations(self, caller youTubeCaller, $page media.MediaPage, stop concurrent.Cancellation, $done fn(media.MediaPage) void) void {
+        var ids = texts.NewList()
+        page.Items.Each(fn(at i32, item media.MediaItem) void capture(&ids) {
+            discard at
+            const id = item.Extra("video-id")
+            if id != "" && item.DurationMs <= 0 { ids.Append(id) }
+        })
+        const waiting = sinty.NewCallback<media.MediaPage>($done)
+        if ids.Len() == 0 {
+            waiting.Call(page)
+            return
+        }
+        var query = col.NewMap<String>()
+        query.Set("part", "contentDetails,status")
+        query.Set("id", texts.Join(ids, ","))
+        const plain = page.Clone()
+        const last = waiting.Clone()
+        const failed = sinty.NewCallback<media.MediaProblem>(fn(problem media.MediaProblem) void capture($plain, $last) {
+            discard problem
+            last.Call(plain)
+        })
+        self.ask(caller, "videos", query, 1, detailLife(), stop, failed, fn(&fields json.Members) void capture($page, $waiting) {
+            var filled = page.Clone()
+            discard eachObject(&fields, "items", fn(&video json.Members) void capture(&filled) {
+                const id = media.WebText(&video, "id", "")
+                const details = videoDetails(&video)
+                var at = filled.Items.Len() - 1
+                while at >= 0 {
+                    var found = false
+                    filled.Items.Edit(at, fn(&item media.MediaItem) void capture(&found, id, details) {
+                        if item.Extra("video-id") != id return
+                        details.fill(&item)
+                        found = true
+                    })
+                    at = if found { -1 } else { at - 1 }
+                }
+            })
+            waiting.Call(filled)
+        })
+    }
+
+    fn firstCaller(self) youTubeCaller {
+        const all = self.links()
+        if all.Len() == 0 return youTubeCaller { link = .None }
+        youTubeCaller { link = .Some(col.At(all, 0)) }
+    }
+
+    fn openAddress(self, address String, stop concurrent.Cancellation, answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>) void {
+        const place = ParseYouTubeAddress(address) else {
+            answer.Call(.Err(media.NewProblem(.NotFound, tr("This is not a YouTube address"))))
+            return
+        }
+        const caller = self.firstCaller()
+        const asks = caller.link.IsSome() || self.ApiKey() != ""
+        if place.VideoId == "" {
+            if !asks {
+                answer.Call(.Err(media.NewProblem(.NotConfigured, tr("Opening a YouTube playlist needs a Google account or an API key."))))
+                return
+            }
+            self.openPlaylist(caller, place.PlaylistId, "", false, stop, answer)
+            return
+        }
+        const start = place.StartMs
+        if !asks {
+            self.finishAddress(youTubeVideo("key", place.VideoId, .None), place.VideoId, start, stop, answer)
+            return
+        }
+        var query = col.NewMap<String>()
+        query.Set("part", "snippet,contentDetails,status")
+        query.Set("id", text.Copy(place.VideoId))
+        const other = self.Clone()
+        const spare = caller.id()
+        const wanted = text.Copy(place.VideoId)
+        const cancel = stop.Clone()
+        const refused = answer.Clone()
+        const failed = sinty.NewCallback<media.MediaProblem>(fn(problem media.MediaProblem) void capture($other, $spare, $wanted, start, $cancel, $refused) {
+            match problem.Kind {
+                NotFound: { refused.Call(.Err(problem.Clone())) }
+                Cancelled: { refused.Call(.Err(problem.Clone())) }
+                _: { other.finishAddress(youTubeVideo(spare, wanted, .None), wanted, start, cancel, refused) }
+            }
+        })
+        const source = self.Clone()
+        const owner = caller.id()
+        const id = text.Copy(place.VideoId)
+        const request = stop.Clone()
+        const waiting = answer.Clone()
+        self.ask(caller, "videos", query, 1, detailLife(), stop, failed, fn(&fields json.Members) void capture($source, $owner, $id, start, $request, $waiting) {
+            var found Option<media.MediaItem> = .None
+            discard eachObject(&fields, "items", fn(&video json.Members) void capture(&found, owner, id) {
+                if found.IsSome() return
+                const details = videoDetails(&video)
+                var item = youTubeVideo(owner, id, objectOf(&video, "snippet"))
+                details.fill(&item)
+                found = .Some($item)
+            })
+            const item = found else {
+                waiting.Call(.Err(media.NewProblem(.NotFound, tr("This YouTube video is private or was removed."))))
+                return
+            }
+            source.finishAddress(item, id, start, request, waiting)
+        })
+    }
+
+    /// Finds a title for the video of an address and gives the page with it.
+    fn finishAddress(self, item media.MediaItem, id String, start i64, stop concurrent.Cancellation, answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>) void {
+        const waiting = answer.Clone()
+        const finish = sinty.NewCallback<media.MediaItem>(fn(found media.MediaItem) void capture($waiting, start) {
+            var named = found.Clone()
+            if named.Title == "" { named.Title = tr("YouTube Video") }
+            if start > 0 { named.SetExtra("start-ms", format.I64(start)) }
+            var page = media.NewMediaPage("YouTube")
+            page.Add($named)
+            page.Total = 1
+            waiting.Call(.Ok($page))
+        })
+        if item.Title != "" {
+            finish.Call(item)
+            return
+        }
+        const chosen = self.value("oembed-base")
+        const base = if chosen != "" { chosen } else { "https://www.youtube.com/oembed" }
+        var query = col.NewMap<String>()
+        query.Set("url", YouTubeWatchAddress(id))
+        query.Set("format", "json")
+        const known = item.Clone()
+        media.RequestWeb(media.NewWebCall("GET", base + "?" + media.WebQuery(query), self.base.agent()), stop, fn(reply Result<media.WebReply, media.MediaProblem>) void capture($known, $finish) {
+            var described = known.Clone()
+            match reply {
+                Ok(answer): {
+                    if answer.Status == 401 || answer.Status == 403 { described.SetExtra("embeddable", "false") }
+                    if answer.Status == 200 { describeFromEmbed(&described, answer.Body) }
+                }
+                Err(_): {}
+            }
+            finish.Call(described)
+        })
+    }
+
+    fn browse(self, request media.PageRequest) void {
+        if text.StartsWith(request.Node, AddressNode()) {
+            self.openAddress(texts.Slice(request.Node, text.ByteLen(AddressNode()), text.ByteLen(request.Node)), request.Stop, request.Done)
+            return
+        }
+        if request.Node == "" {
+            request.Done.Call(.Ok(self.root()))
+            return
+        }
+        const node = media.ParseNode(request.Node) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+            return
+        }
+        const link = if node.LinkId == "key" { .None } else { linkOf(self.links(), node.LinkId) }
+        if link.IsNone() && node.LinkId != "key" {
+            request.Done.Call(.Err(media.NewProblem(.NeedsAccount, youTubeReason())))
+            return
+        }
+        const caller = youTubeCaller { link = link }
+        if node.Kind == "subscriptions" {
+            self.openSubscriptions(caller, request)
+            return
+        }
+        if node.Kind == "playlists" {
+            self.openPlaylists(caller, request)
+            return
+        }
+        if node.Kind == "liked" {
+            self.openLiked(caller, request)
+            return
+        }
+        if node.Kind == "channel" {
+            self.openChannel(caller, node.Id, request)
+            return
+        }
+        if node.Kind == "playlist" {
+            self.openPlaylist(caller, node.Id, request.Token, false, request.Stop, request.Done)
+            return
+        }
+        request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+    }
+
+    fn root(self) media.MediaPage {
+        const all = self.links()
+        if all.Len() == 0 {
+            if self.ApiKey() == "" return accountsPage("YouTube", youTubeReason())
+            return accountsPage("YouTube", tr("Search YouTube, or add a Google account for subscriptions and playlists."))
+        }
+        var page = media.NewMediaPage("YouTube")
+        const several = all.Len() > 1
+        all.Each(fn(at i32, link media.AccountLink) void capture(&page, several) {
+            discard at
+            const sections = ["subscriptions", "playlists", "liked"]
+            const titles = [tr("Subscriptions"), tr("Your Playlists"), tr("Liked Videos")]
+            var place u64 = 0
+            while place < 3 {
+                const label = if several { link.Title + ", " + titles[place] } else { text.Copy(titles[place]) }
+                var item = media.NewMediaItem(YouTubeId(), media.NodeOf(link.Id, sections[place], ""), .Folder, label)
+                item.Attribution = "YouTube"
+                page.Add($item)
+                place += 1
+            }
+        })
+        page.Total = page.Items.Len()
+        page
+    }
+
+    fn openSubscriptions(self, caller youTubeCaller, request media.PageRequest) void {
+        var query = pageQuery("snippet", request.Token)
+        query.Set("mine", "true")
+        query.Set("order", "alphabetical")
+        query.Set("maxResults", "50")
+        const owner = caller.id()
+        const answer = request.Done.Clone()
+        self.ask(caller, "subscriptions", query, 1, listLife(), request.Stop, failing<media.MediaPage>(request.Done), fn(&fields json.Members) void capture($owner, $answer) {
+            var page = youTubePage(&fields, tr("Subscriptions"))
+            discard eachObject(&fields, "items", fn(&entry json.Members) void capture(&page, owner) {
+                var snippet = media.WebObject(&entry, "snippet")
+                var resource = media.WebObject(&snippet, "resourceId")
+                const id = media.WebText(&resource, "channelId", "")
+                if id == "" return
+                var item = media.NewMediaItem(YouTubeId(), media.NodeOf(owner, "channel", id), .Channel, media.WebText(&snippet, "title", ""))
+                item.ImageUrl = youTubeThumbnail(&snippet)
+                item.ExternalUrl = "https://www.youtube.com/channel/" + id
+                item.ExternalLabel = tr("Open on YouTube")
+                item.Attribution = "YouTube"
+                page.Add($item)
+            })
+            answer.Call(.Ok($page))
+        })
+    }
+
+    fn openPlaylists(self, caller youTubeCaller, request media.PageRequest) void {
+        var query = pageQuery("snippet,contentDetails", request.Token)
+        query.Set("mine", "true")
+        const owner = caller.id()
+        const answer = request.Done.Clone()
+        self.ask(caller, "playlists", query, 1, listLife(), request.Stop, failing<media.MediaPage>(request.Done), fn(&fields json.Members) void capture($owner, $answer) {
+            var page = youTubePage(&fields, tr("Your Playlists"))
+            discard eachObject(&fields, "items", fn(&entry json.Members) void capture(&page, owner) {
+                const id = media.WebText(&entry, "id", "")
+                var snippet = media.WebObject(&entry, "snippet")
+                var item = media.NewMediaItem(YouTubeId(), media.NodeOf(owner, "playlist", id), .Playlist, media.WebText(&snippet, "title", ""))
+                var details = media.WebObject(&entry, "contentDetails")
+                if details.Has("itemCount") {
+                    const count = smallNumber(&details, "itemCount", 0)
+                    item.Subtitle = i18n.Fill1(trN("%d video", "%d videos", count), format.I32(count))
+                }
+                item.ImageUrl = youTubeThumbnail(&snippet)
+                item.ExternalUrl = "https://www.youtube.com/playlist?list=" + id
+                item.ExternalLabel = tr("Open on YouTube")
+                item.Attribution = "YouTube"
+                page.Add($item)
+            })
+            answer.Call(.Ok($page))
+        })
+    }
+
+    fn openLiked(self, caller youTubeCaller, request media.PageRequest) void {
+        var query = pageQuery("snippet,contentDetails,status", request.Token)
+        query.Set("myRating", "like")
+        const owner = caller.id()
+        const answer = request.Done.Clone()
+        self.ask(caller, "videos", query, 1, listLife(), request.Stop, failing<media.MediaPage>(request.Done), fn(&fields json.Members) void capture($owner, $answer) {
+            var page = youTubePage(&fields, tr("Liked Videos"))
+            discard eachObject(&fields, "items", fn(&video json.Members) void capture(&page, owner) {
+                const id = media.WebText(&video, "id", "")
+                const details = videoDetails(&video)
+                var item = youTubeVideo(owner, id, objectOf(&video, "snippet"))
+                details.fill(&item)
+                page.Add($item)
+            })
+            answer.Call(.Ok($page))
+        })
+    }
+
+    /// Opens the list with all the videos of a channel.
+    fn openChannel(self, caller youTubeCaller, channel String, request media.PageRequest) void {
+        const known = self.value("uploads-" + channel)
+        if known != "" {
+            self.openPlaylist(caller, known, request.Token, true, request.Stop, request.Done)
+            return
+        }
+        var query = col.NewMap<String>()
+        query.Set("part", "contentDetails")
+        query.Set("id", text.Copy(channel))
+        const source = self.Clone()
+        const owner = caller.Clone()
+        const id = text.Copy(channel)
+        const token = text.Copy(request.Token)
+        const cancel = request.Stop.Clone()
+        const answer = request.Done.Clone()
+        self.ask(caller, "channels", query, 1, detailLife(), request.Stop, failing<media.MediaPage>(request.Done), fn(&fields json.Members) void capture($source, $owner, $id, $token, $cancel, $answer) {
+            var uploads = ""
+            const count = eachObject(&fields, "items", fn(&entry json.Members) void capture(&uploads) {
+                if uploads != "" return
+                var details = media.WebObject(&entry, "contentDetails")
+                var related = media.WebObject(&details, "relatedPlaylists")
+                uploads = media.WebText(&related, "uploads", "")
+            })
+            if uploads == "" {
+                const reason = if count == 0 { tr("This channel is not available") } else { tr("This channel has no public videos") }
+                answer.Call(.Err(media.NewProblem(.NotFound, reason)))
+                return
+            }
+            source.keep("uploads-" + id, .Some(text.Copy(uploads)))
+            source.openPlaylist(owner, uploads, token, true, cancel, answer)
+        })
+    }
+
+    /// Opens a playlist; one of a channel takes the name of the channel.
+    fn openPlaylist(
+        self,
+        caller youTubeCaller,
+        playlist String,
+        token String,
+        channel bool,
+        stop concurrent.Cancellation,
+        answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>
+    ) void {
+        var query = pageQuery("snippet,contentDetails", token)
+        query.Set("playlistId", text.Copy(playlist))
+        const source = self.Clone()
+        const owner = caller.Clone()
+        const cancel = stop.Clone()
+        const waiting = answer.Clone()
+        self.ask(caller, "playlistItems", query, 1, listLife(), stop, failing<media.MediaPage>(answer), fn(&fields json.Members) void capture($source, $owner, $cancel, $waiting, channel) {
+            var page = youTubePage(&fields, tr("Playlist"))
+            const id = owner.id()
+            discard eachObject(&fields, "items", fn(&entry json.Members) void capture(&page, id) {
+                var snippet = media.WebObject(&entry, "snippet")
+                var details = media.WebObject(&entry, "contentDetails")
+                var resource = media.WebObject(&snippet, "resourceId")
+                const video = media.WebText(&details, "videoId", media.WebText(&resource, "videoId", ""))
+                const title = media.WebText(&snippet, "title", "")
+                if video == "" || title == "Private video" || title == "Deleted video" return
+                snippet.SetText("title", title)
+                page.Add(youTubeVideo(id, video, .Some(snippet)))
+            })
+            const last = waiting.Clone()
+            source.addDurations(owner, $page, cancel, fn(filled media.MediaPage) void capture($last, channel) {
+                var named = filled.Clone()
+                if channel && named.Items.Len() > 0 {
+                    const name = text.Copy(col.At(named.Items, 0).Subtitle)
+                    if name != "" { named.Title = name }
+                }
+                last.Call(.Ok($named))
+            })
+        })
+    }
+
+    fn search(self, request media.PageRequest) void {
+        const caller = self.firstCaller()
+        const keyed = self.ApiKey() != ""
+        if caller.link.IsNone() && !keyed {
+            request.Done.Call(.Ok(accountsPage("YouTube", youTubeReason())))
+            return
+        }
+        if caller.link.IsNone() || !keyed {
+            self.searchAs(caller, request.Query, request.Token, request.Stop, failing<media.MediaPage>(request.Done), request.Done)
+            return
+        }
+        const source = self.Clone()
+        const words = text.Copy(request.Query)
+        const token = text.Copy(request.Token)
+        const cancel = request.Stop.Clone()
+        const answer = request.Done.Clone()
+        const failed = sinty.NewCallback<media.MediaProblem>(fn(problem media.MediaProblem) void capture($source, $words, $token, $cancel, $answer) {
+            const again = match problem.Kind {
+                NotConfigured: true
+                NeedsAccount: true
+                AuthFailed: true
+                RateLimited: true
+                _: false
+            }
+            if !again {
+                answer.Call(.Err(problem.Clone()))
+                return
+            }
+            source.searchAs(youTubeCaller { link = .None }, words, token, cancel, failing<media.MediaPage>(answer), answer)
+        })
+        self.searchAs(caller, request.Query, request.Token, request.Stop, failed, request.Done)
+    }
+
+    fn searchAs(
+        self,
+        caller youTubeCaller,
+        words String,
+        token String,
+        stop concurrent.Cancellation,
+        failed sinty.Callback<media.MediaProblem>,
+        answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>
+    ) void {
+        const wanted = texts.Trim(words)
+        var query = pageQuery("snippet", token)
+        query.Set("type", "video")
+        query.Set("q", text.Copy(wanted))
+        query.Set("safeSearch", "moderate")
+        const source = self.Clone()
+        const owner = caller.Clone()
+        const cancel = stop.Clone()
+        const waiting = answer.Clone()
+        const title = i18n.Fill1(tr("Results for “%s”"), wanted)
+        self.ask(caller, "search", query, YouTubeSearchCost(), searchLife(), stop, failed, fn(&fields json.Members) void capture($source, $owner, $cancel, $waiting, $title) {
+            var page = youTubePage(&fields, title)
+            if page.Total > 500 { page.Total = -1 }
+            const id = owner.id()
+            discard eachObject(&fields, "items", fn(&entry json.Members) void capture(&page, id) {
+                var found = media.WebObject(&entry, "id")
+                const video = media.WebText(&found, "videoId", "")
+                if video == "" return
+                var item = youTubeVideo(id, video, objectOf(&entry, "snippet"))
+                item.Title = withoutEntities(item.Title)
+                page.Add($item)
+            })
+            const last = waiting.Clone()
+            source.addDurations(owner, $page, cancel, fn(filled media.MediaPage) void capture($last) { last.Call(.Ok(filled.Clone())) })
+        })
+    }
+
+    fn resolve(self, request media.PlayRequest) void {
+        const node = media.ParseNode(request.Item.Id) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Unknown item"))))
+            return
+        }
+        if node.Kind != "video" {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Unknown item"))))
+            return
+        }
+        const address = YouTubeWatchAddress(node.Id)
+        if request.Item.Extra("embeddable") == "false" || !webview.EngineAvailable() {
+            request.Done.Call(.Ok(media.ExternalPlayback(address)))
+            return
+        }
+        const source = self.Clone()
+        const id = text.Copy(node.Id)
+        const player = NewWebPlayer(self.base.host(), self.Origin() + "/", 200, 200, fn(item media.MediaItem, start i64) String capture($source, $id) {
+            const known = item.Extra("video-id")
+            const kept = sinty.TryParseInt64(item.Extra("start-ms")) else { 0 }
+            source.PlayerPage(if known != "" { known } else { text.Copy(id) }, if start > 0 { start } else { kept })
+        })
+        var playback = media.EmbeddedPlayback(player)
+        playback.Uri = address
+        playback.SetHeader("Referer", self.Origin() + "/")
+        request.Done.Call(.Ok($playback))
+    }
+
+    /// Writes the page that plays a video.
+    fn PlayerPage(self, video String, startMs i64) String {
+        const refused = ScriptText(tr("The owner does not allow this video to play outside YouTube."))
+        var page = youTubePlayerPage()
+        page = texts.Replace(page, "@BRIDGE@", BridgeScript())
+        page = texts.Replace(page, "@VIDEO@", ScriptText(video))
+        page = texts.Replace(page, "@START@", format.I64(startMs / 1000))
+        page = texts.Replace(page, "@ORIGIN@", ScriptText(self.Origin()))
+        page = texts.Replace(page, "@E2@", ScriptText(tr("This video address is not valid.")))
+        page = texts.Replace(page, "@E5@", ScriptText(tr("This video cannot be played here.")))
+        page = texts.Replace(page, "@E100@", ScriptText(tr("This video was removed or made private.")))
+        page = texts.Replace(page, "@E150@", refused)
+        texts.Replace(page, "@E153@", ScriptText(tr("YouTube refused to start the player in this app.")))
+    }
+}
+
+fn youTubeReason() String {
+    tr("Add your Google account in Online Accounts and switch on Videos, or enter a personal YouTube API key in Settings.")
+}
+
+fn todayName() String {
+    const now = gio.NewDateTimeNowUtc() else { return "" }
+    const name = now.Format("%Y-%m-%d") else { return "" }
+    name
+}
+
+/// The files that may hold the key, the one of the person first.
+fn YouTubeConfigPaths() texts.List {
+    var paths = texts.NewList()
+    paths.Append(gio.BuildFilename(gio.XdgUserConfigDir(), "singularity/accounts/oauth-clients.json"))
+    paths.Append("/etc/singularity/oauth-clients.json")
+    gio.XdgSystemDataDirs().Visit(fn(folder String) void capture(&paths) { paths.Append(gio.BuildFilename(folder, "singularity/oauth-clients.json")) })
+    paths.Append("/opt/local/share/singularity/oauth-clients.json")
+    paths
+}
+
+/// Reads the YouTube key from a file with the clients of the desktop.
+fn YouTubeKeyFrom(path String) String {
+    const content = readText(path) else { return "" }
+    const parsed = parseMembers(content) else { return "" }
+    var fields = parsed
+    var section = media.WebObject(&fields, "youtube")
+    texts.Trim(media.WebText(&section, "api_key", ""))
+}
+
+fn readYouTube(call youTubeCall, content String) void {
+    const parsed = parseMembers(content) else {
+        call.failed.Call(media.NewProblem(.Protocol, tr("YouTube sent an unexpected answer")))
+        return
+    }
+    var fields = parsed
+    call.next.Call(&fields)
+}
+
+/// What YouTube says when it refuses a request.
+struct YouTubeError {
+    Status i32
+    Message String
+    Reasons texts.List
+
+    fn Has(self, reason String) bool { self.Reasons.Contains(reason) }
+
+    /// Tells whether one of the reasons, with spaces between them, was given.
+    fn hasOne(self, reasons String) bool {
+        const wanted = texts.Split(reasons, 32)
+        var at = 0
+        while at < wanted.Len() {
+            if self.Has(wanted.At(at)) return true
+            at += 1
+        }
+        false
+    }
+}
+
+fn ReadYouTubeError(status i32, content String) YouTubeError {
+    var error = YouTubeError { Status = status Message = "" Reasons = texts.NewList() }
+    const parsed = parseMembers(content) else { return error }
+    var fields = parsed
+    var problem = media.WebObject(&fields, "error")
+    error.Message = media.WebText(&problem, "message", "")
+    const named = media.WebText(&problem, "status", "")
+    if named != "" { error.Reasons.Append(named) }
+    addReasons(&error, &problem, "errors")
+    addReasons(&error, &problem, "details")
+    error
+}
+
+fn addReasons(&error YouTubeError, &problem json.Members, key String) void {
+    discard eachObject(&problem, key, fn(&entry json.Members) void capture(&error) {
+        const reason = media.WebText(&entry, "reason", "")
+        if reason != "" && !error.Reasons.Contains(reason) { error.Reasons.Append(reason) }
+    })
+}
+
+/// Explains why YouTube refused a request.
+fn YouTubeProblem(error YouTubeError, account bool) media.MediaProblem {
+    const detail = if error.Message != "" { text.Copy(error.Message) } else { i18n.Fill1(tr("HTTP %u"), format.I32(error.Status)) }
+    if error.hasOne("quotaExceeded dailyLimitExceeded RATE_LIMIT_EXCEEDED rateLimitExceeded") || error.Status == 429 {
+        return media.NewProblem(.RateLimited, tr("Daily YouTube quota used up. Resets at midnight Pacific Time."))
+    }
+    if error.hasOne("API_KEY_INVALID keyInvalid") {
+        return media.NewProblem(.NotConfigured, tr("Invalid YouTube API key. Check it in the Videos settings."))
+    }
+    if error.hasOne("API_KEY_SERVICE_BLOCKED API_KEY_HTTP_REFERRER_BLOCKED API_KEY_IP_ADDRESS_BLOCKED API_KEY_ANDROID_APP_BLOCKED API_KEY_IOS_APP_BLOCKED") {
+        return media.NewProblem(.NotConfigured, tr("The YouTube API key is restricted and cannot be used by this computer. Allow the YouTube Data API v3 for it, without website restrictions."))
+    }
+    if error.hasOne("SERVICE_DISABLED accessNotConfigured") {
+        const means = if account { tr("sign-in") } else { tr("key") }
+        return media.NewProblem(.NotConfigured, i18n.Fill1(tr("The YouTube Data API v3 is not enabled in the Google project of this %s."), means))
+    }
+    if error.hasOne("ACCESS_TOKEN_SCOPE_INSUFFICIENT insufficientPermissions") {
+        return media.NewProblem(.NeedsAccount, tr("Google did not allow YouTube for this account. Switch on Videos for it in Online Accounts and sign in again."))
+    }
+    if error.Status == 401 && account {
+        return media.NewProblem(.AuthFailed, tr("Google refused the sign-in. Sign in again in Online Accounts."))
+    }
+    if error.Status == 401 || error.Has("forbidden") && !account {
+        return media.NewProblem(.NotConfigured, tr("YouTube needs a Google account or an API key."))
+    }
+    if error.Has("youtubeSignupRequired") return media.NewProblem(.NeedsAccount, tr("This Google account has no YouTube channel yet."))
+    if error.hasOne("subscriptionForbidden playlistForbidden forbidden") {
+        return media.NewProblem(.AuthFailed, i18n.Fill1(tr("YouTube does not allow this list: %s"), detail))
+    }
+    if error.hasOne("channelNotFound playlistNotFound videoNotFound") || error.Status == 404 {
+        return media.NewProblem(.NotFound, i18n.Fill1(tr("YouTube could not find it: %s"), detail))
+    }
+    if error.Status >= 500 return media.NewProblem(.Network, i18n.Fill1(tr("YouTube is not answering: %s"), detail))
+    media.NewProblem(.Protocol, i18n.Fill1(tr("YouTube refused the request: %s"), detail))
+}
+
+fn youTubeThumbnail(&snippet json.Members) String {
+    var sizes = media.WebObject(&snippet, "thumbnails")
+    const names = ["high", "medium", "standard", "default"]
+    var at u64 = 0
+    while at < 4 {
+        var size = media.WebObject(&sizes, names[at])
+        const address = media.WebText(&size, "url", "")
+        if address != "" return address
+        at += 1
+    }
+    ""
+}
+
+/// Reads a length such as PT1H2M3S, in milliseconds.
+fn ParseIsoDuration(value String) i64 {
+    if !text.StartsWith(value, "P") return 0
+    var total i64 = 0
+    var number i64 = 0
+    var clock = false
+    var at u64 = 1
+    while at < text.ByteLen(value) {
+        const letter = texts.ByteAt(value, at)
+        at += 1
+        if letter >= 48 && letter <= 57 {
+            number = number * 10 + (i64.From(letter) - 48)
+            continue
+        }
+        if letter == 84 { clock = true }
+        total += number * isoSeconds(letter, clock)
+        number = 0
+    }
+    total * 1000
+}
+
+fn isoSeconds(letter u8, clock bool) i64 {
+    if letter == 68 return 86400
+    if letter == 72 return 3600
+    if letter == 77 return if clock { 60 } else { 2592000 }
+    if letter == 83 return 1
+    if letter == 87 return 604800
+    0
+}
+
+fn YouTubeWatchAddress(video String) String { "https://www.youtube.com/watch?v=" + gio.UriEscapeString(video, "", false) }
+
+/// What a list of videos adds to what is known of one.
+struct youTubeDetails {
+    durationMs i64
+    embeddable bool
+
+    fn fill(self, &item media.MediaItem) void {
+        item.DurationMs = self.durationMs
+        if !self.embeddable { item.SetExtra("embeddable", "false") }
+    }
+}
+
+fn videoDetails(&video json.Members) youTubeDetails {
+    var details = media.WebObject(&video, "contentDetails")
+    var status = media.WebObject(&video, "status")
+    youTubeDetails { durationMs = ParseIsoDuration(media.WebText(&details, "duration", "")) embeddable = media.WebFlag(&status, "embeddable", true) }
+}
+
+fn youTubeVideo(owner String, id String, $described Option<json.Members>) media.MediaItem {
+    const given = described else { json.NewMembers() }
+    var snippet = given
+    var item = media.NewMediaItem(YouTubeId(), media.NodeOf(owner, "video", id), .Video, media.WebText(&snippet, "title", ""))
+    const channel = media.WebText(&snippet, "channelTitle", "")
+    item.Subtitle = media.WebText(&snippet, "videoOwnerChannelTitle", channel)
+    if item.Subtitle == "" { item.Subtitle = text.Copy(channel) }
+    item.Artist = text.Copy(item.Subtitle)
+    item.ImageUrl = youTubeThumbnail(&snippet)
+    item.ExternalUrl = YouTubeWatchAddress(id)
+    item.ExternalLabel = tr("Open on YouTube")
+    item.Attribution = "YouTube"
+    item.SetExtra("video-id", id)
+    const published = media.WebText(&snippet, "publishedAt", "")
+    if text.ByteLen(published) >= 4 { item.Year = smallCount(texts.Slice(published, 0, 4), 0) }
+    item
+}
+
+fn describeFromEmbed(&item media.MediaItem, content String) void {
+    const parsed = parseMembers(content) else { return }
+    var fields = parsed
+    item.Title = media.WebText(&fields, "title", "")
+    item.Subtitle = media.WebText(&fields, "author_name", "")
+    item.Artist = text.Copy(item.Subtitle)
+    item.ImageUrl = media.WebText(&fields, "thumbnail_url", "")
+}
+
+fn pageQuery(part String, token String) col.Map<String> {
+    var query = col.NewMap<String>()
+    query.Set("part", text.Copy(part))
+    query.Set("maxResults", "25")
+    if token != "" { query.Set("pageToken", text.Copy(token)) }
+    query
+}
+
+fn youTubePage(&fields json.Members, title String) media.MediaPage {
+    var page = media.NewMediaPage(title)
+    page.NextToken = media.WebText(&fields, "nextPageToken", "")
+    var info = media.WebObject(&fields, "pageInfo")
+    page.Total = smallNumber(&info, "totalResults", page.Total)
+    page
+}
+
+fn withoutEntities(value String) String {
+    var plain = texts.Replace(value, "&quot;", "\"")
+    plain = texts.Replace(plain, "&#39;", "'")
+    plain = texts.Replace(plain, "&amp;", "&")
+    plain = texts.Replace(plain, "&lt;", "<")
+    texts.Replace(plain, "&gt;", ">")
+}
+
+/// The video, the playlist and the moment an address names.
+struct YouTubeAddress {
+    VideoId String
+    PlaylistId String
+    StartMs i64
+}
+
+fn queryValue(query String, name String) Option<String> {
+    const parts = texts.Split(query, 38)
+    var found Option<String> = .None
+    var at = 0
+    while at < parts.Len() {
+        const pair = texts.Cut(parts.At(at), "=")
+        at += 1
+        if decoded(texts.Replace(pair.Before, "+", " ")) == name { found = .Some(decoded(pair.After)) }
+    }
+    found
+}
+
+/// Reads the address of a video or of a playlist of YouTube.
+fn ParseYouTubeAddress(address String) Option<YouTubeAddress> {
+    const parts = gio.ParseUri(texts.Trim(address)) else { return .None }
+    var host = texts.Lower(orEmpty(parts.Host))
+    if text.StartsWith(host, "www.") { host = texts.Slice(host, 4, text.ByteLen(host)) }
+    if text.StartsWith(host, "m.") { host = texts.Slice(host, 2, text.ByteLen(host)) }
+    const path = text.Copy(parts.Path)
+    const query = orEmpty(parts.Query)
+    var video = ""
+    var playlist = ""
+    if host == "youtu.be" {
+        video = if text.StartsWith(path, "/") { texts.Slice(path, 1, text.ByteLen(path)) } else { text.Copy(path) }
+    } else {
+        if host != "youtube.com" && host != "music.youtube.com" && host != "youtube-nocookie.com" return .None
+        video = if path == "/watch" { orEmpty(queryValue(query, "v")) } else { videoInPath(path) }
+        playlist = orEmpty(queryValue(query, "list"))
+    }
+    const first = texts.Cut(video, "/")
+    const id = if matches("^[A-Za-z0-9_-]{6,20}$", first.Before) { text.Copy(first.Before) } else { "" }
+    if id == "" && playlist == "" return .None
+    const moment = queryValue(query, "t")
+    const start = if moment.IsSome() { moment } else { queryValue(query, "start") }
+    .Some(YouTubeAddress { VideoId = id PlaylistId = playlist StartMs = momentOf(orEmpty(start)) })
+}
+
+fn videoInPath(path String) String {
+    const prefixes = ["/shorts/", "/embed/", "/live/", "/v/"]
+    var at u64 = 0
+    while at < 4 {
+        if text.StartsWith(path, prefixes[at]) return texts.Slice(path, text.ByteLen(prefixes[at]), text.ByteLen(path))
+        at += 1
+    }
+    ""
+}
+
+/// Reads a moment such as 1m5s or 65, in milliseconds.
+fn momentOf(value String) i64 {
+    var total i64 = 0
+    var number i64 = 0
+    var at u64 = 0
+    while at < text.ByteLen(value) {
+        const letter = texts.ByteAt(value, at)
+        at += 1
+        if letter >= 48 && letter <= 57 {
+            number = number * 10 + (i64.From(letter) - 48)
+            continue
+        }
+        if letter == 104 { total += number * 3600 }
+        if letter == 109 { total += number * 60 }
+        if letter == 115 { total += number }
+        number = 0
+    }
+    (total + number) * 1000
+}
+
+/// The page of the player, with marks where the video, the texts and the bridge go.
+fn youTubePlayerPage() String {
+    "<!DOCTYPE html>\n" +
+        "<html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"strict-origin-when-cross-origin\">\n" +
+        "<style>html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}#player{width:100%;height:100%;border:0}</style>\n" +
+        "</head><body><div id=\"player\"></div><script>@BRIDGE@\n" +
+        "var player = null;\n" +
+        "var states = {\"-1\": \"stopped\", \"0\": \"ended\", \"1\": \"playing\", \"2\": \"paused\", \"3\": \"buffering\", \"5\": \"stopped\"};\n" +
+        "var errors = {\"2\": @E2@, \"5\": @E5@, \"100\": @E100@, \"101\": @E150@, \"150\": @E150@, \"153\": @E153@};\n" +
+        "function info(e) {\n" +
+        "  var o = {event: e};\n" +
+        "  if (player && player.getCurrentTime) {\n" +
+        "    o.position = player.getCurrentTime() || 0;\n" +
+        "    o.duration = player.getDuration() || 0;\n" +
+        "    o.volume = (player.getVolume ? player.getVolume() : 100) / 100;\n" +
+        "  }\n" +
+        "  videosPost(o);\n" +
+        "}\n" +
+        "window.onYouTubeIframeAPIReady = function () {\n" +
+        "  player = new YT.Player(\"player\", {\n" +
+        "    width: \"100%\", height: \"100%\", videoId: @VIDEO@,\n" +
+        "    playerVars: {autoplay: 1, playsinline: 1, start: @START@, rel: 0, origin: @ORIGIN@},\n" +
+        "    events: {\n" +
+        "      onReady: function () { info(\"ready\"); setInterval(function () { info(\"tick\"); }, 1000); },\n" +
+        "      onStateChange: function (ev) { info(states[String(ev.data)] || \"tick\"); },\n" +
+        "      onError: function (ev) { videosPost({event: \"error\", code: ev.data, message: errors[String(ev.data)] || \"\"}); }\n" +
+        "    }\n" +
+        "  });\n" +
+        "};\n" +
+        "window.videosBridge = {\n" +
+        "  play: function () { if (player) player.playVideo(); },\n" +
+        "  pause: function () { if (player) player.pauseVideo(); },\n" +
+        "  seek: function (s) { if (player) player.seekTo(s, true); },\n" +
+        "  volume: function (v) { if (player) { player.setVolume(Math.round(v * 100)); if (v > 0) player.unMute(); } }\n" +
+        "};\n" +
+        "</script><script src=\"https://www.youtube.com/iframe_api\"></script></body></html>"
+}
+
+fn NewYouTubeSource() YouTubeSource {
+    const source = YouTubeSource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = YouTubeId() Title = "YouTube" IconName = "video-x-generic-symbolic" Kinds = media.KindVideo()
+            Features = media.FeatureBrowse() | media.FeatureSearch() | media.FeatureEmbed() | media.FeatureUrls() AccountCapability = "videos"
+        })
+        base = newAccountBase("google")
+        state = cells.NewCell<youTubeState>(youTubeState { configs = .None })
+    }
+    const starting = source.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) { starting.start(host) })
+    const stopping = source.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.base.stop() })
+    const asked = source.Clone()
+    source.Source.SetTrouble(fn() String capture($asked) { if asked.available() { "" } else { youTubeReason() } })
+    const browsing = source.Clone()
+    source.Source.SetBrowse(fn(request media.PageRequest) void capture($browsing) { browsing.browse(request) })
+    const searching = source.Clone()
+    source.Source.SetSearch(fn(request media.PageRequest) void capture($searching) { searching.search(request) })
+    const resolving = source.Clone()
+    source.Source.SetResolve(fn(request media.PlayRequest) void capture($resolving) { resolving.resolve(request) })
+    source
+}

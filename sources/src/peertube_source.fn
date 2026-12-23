@@ -1,0 +1,410 @@
+package singularity.mediaplugins
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sinty.mediasources as media
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+fn PeerTubeId() String { "peertube" }
+
+/// What a node that holds an address starts with.
+fn AddressNode() String { "url:" }
+
+fn peerTubePage() i32 { 24 }
+
+struct peerTubeState { host Option<media.MediaHost> }
+
+/// The videos of PeerTube instances.
+struct PeerTubeSource implements col.Cloner<PeerTubeSource> {
+    Source media.MediaSource
+    state cells.Cell<peerTubeState>
+
+    fn Clone(self) PeerTubeSource { PeerTubeSource { Source = self.Source.Clone() state = self.state.Clone() } }
+
+    fn host(self) Option<media.MediaHost> {
+        cells.Read<peerTubeState, Option<media.MediaHost>>(self.state, fn(state peerTubeState) Option<media.MediaHost> {
+            cells.Kept<media.MediaHost>(state.host)
+        })
+    }
+
+    fn value(self, key String) Option<String> {
+        const host = self.host() else { return .None }
+        host.GetValue(PeerTubeId(), key)
+    }
+
+    /// The instances a person chose, without repetitions.
+    fn Instances(self) texts.List {
+        const chosen = self.value("instances") else { "" }
+        const wanted = if texts.Trim(chosen) != "" { chosen } else { "https://framatube.org" }
+        const parts = texts.Split(texts.Replace(texts.Replace(texts.Replace(wanted, "\n", " "), ",", " "), ";", " "), 32)
+        var list = texts.NewList()
+        var at = 0
+        while at < parts.Len() {
+            const name = media.TrimSlash(texts.Trim(parts.At(at)))
+            at += 1
+            if name == "" continue
+            const plain = !text.StartsWith(name, "http://") && !text.StartsWith(name, "https://")
+            const address = if plain { "https://" + name } else { name }
+            if !list.Contains(address) { list.Append($address) }
+        }
+        list
+    }
+
+    /// The service that searches all the instances, or an empty text to search the first one only.
+    fn searchIndex(self) String {
+        const chosen = self.value("search-index") else { return "https://sepiasearch.org" }
+        media.TrimSlash(texts.Trim(chosen))
+    }
+
+    fn fetch(self, url String, stop concurrent.Cancellation, failed sinty.Callback<media.MediaProblem>, $use fn(&json.Members) void) void {
+        const failure = failed.Clone()
+        const address = text.Copy(url)
+        const next = newReader($use)
+        const agent = hostAgent(self.host())
+        media.RequestWeb(media.NewWebCall("GET", url, agent), stop, fn(reply Result<media.WebReply, media.MediaProblem>) void capture($failure, $address, $next) {
+            match reply {
+                Ok(answer): {
+                    if answer.Status < 200 || answer.Status >= 300 {
+                        failure.Call(peerTubeProblem(address, answer))
+                        return
+                    }
+                    const parsed = parseMembers(answer.Body) else {
+                        failure.Call(media.NewProblem(.Protocol, tr("PeerTube sent an unexpected answer")))
+                        return
+                    }
+                    var fields = parsed
+                    next.Call(&fields)
+                }
+                Err(problem): { failure.Call(problem) }
+            }
+        })
+    }
+
+    fn openAddress(self, address String, stop concurrent.Cancellation, answer sinty.Callback<Result<media.MediaPage, media.MediaProblem>>) void {
+        const place = ParsePeerTubeAddress(address) else {
+            answer.Call(.Err(media.NewProblem(.NotFound, notPeerTube())))
+            return
+        }
+        const refused = answer.Clone()
+        const failed = sinty.NewCallback<media.MediaProblem>(fn(problem media.MediaProblem) void capture($refused) {
+            match problem.Kind {
+                Protocol: { refused.Call(.Err(media.NewProblem(.NotFound, notPeerTube()))) }
+                _: { refused.Call(.Err(problem.Clone())) }
+            }
+        })
+        const instance = text.Copy(place.Instance)
+        const waiting = answer.Clone()
+        const url = place.Instance + "/api/v1/videos/" + gio.UriEscapeString(place.VideoId, "", false)
+        self.fetch(url, stop, failed, fn(&video json.Members) void capture($instance, $waiting) {
+            if !hasText(&video, "uuid") {
+                waiting.Call(.Err(media.NewProblem(.NotFound, notPeerTube())))
+                return
+            }
+            var page = media.NewMediaPage("PeerTube")
+            page.Add(peerTubeVideo(instance, &video))
+            page.Total = 1
+            waiting.Call(.Ok($page))
+        })
+    }
+
+    fn browse(self, request media.PageRequest) void {
+        if text.StartsWith(request.Node, AddressNode()) {
+            self.openAddress(texts.Slice(request.Node, text.ByteLen(AddressNode()), text.ByteLen(request.Node)), request.Stop, request.Done)
+            return
+        }
+        if request.Node == "" {
+            request.Done.Call(.Ok(peerTubeRoot(self.Instances())))
+            return
+        }
+        const node = media.ParseNode(request.Node) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+            return
+        }
+        const instance = decoded(node.LinkId)
+        if node.Kind == "instance" {
+            var page = media.NewMediaPage(hostName(instance))
+            addPeerTubeSections(&page, instance, false)
+            request.Done.Call(.Ok($page))
+            return
+        }
+        const offset = media.PageOffset(request.Token)
+        var query = col.NewMap<String>()
+        query.Set("start", format.I32(offset))
+        query.Set("count", format.I32(peerTubePage()))
+        query.Set("nsfw", "false")
+        query.Set("sort", if node.Kind == "trending" { "-trending" } else { "-publishedAt" })
+        if node.Kind == "local" { query.Set("isLocal", "true") }
+        const channel = node.Kind == "channel"
+        const title = peerTubeTitle(node.Kind, node.Id)
+        if title == "" && !channel {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Nothing to show here"))))
+            return
+        }
+        const path = if channel { "/api/v1/video-channels/" + gio.UriEscapeString(node.Id, "@", false) + "/videos" } else { "/api/v1/videos" }
+        const answer = request.Done.Clone()
+        const url = instance + path + "?" + media.WebQuery(query)
+        self.fetch(url, request.Stop, failing<media.MediaPage>(request.Done), fn(&fields json.Members) void capture($instance, $title, $answer, offset, channel) {
+            var page = peerTubeVideos(instance, &fields, title, offset)
+            if channel && page.Items.Len() > 0 { page.Title = text.Copy(col.At(page.Items, 0).Subtitle) }
+            answer.Call(.Ok($page))
+        })
+    }
+
+    fn search(self, request media.PageRequest) void {
+        const offset = media.PageOffset(request.Token)
+        const words = texts.Trim(request.Query)
+        var query = col.NewMap<String>()
+        query.Set("search", text.Copy(words))
+        query.Set("start", format.I32(offset))
+        query.Set("count", format.I32(peerTubePage()))
+        query.Set("nsfw", "false")
+        const index = self.searchIndex()
+        const base = if index != "" { index } else { firstOf(self.Instances()) }
+        const url = base + "/api/v1/search/videos?" + media.WebQuery(query)
+        const title = i18n.Fill1(tr("Results for “%s”"), words)
+        const answer = request.Done.Clone()
+        self.fetch(url, request.Stop, failing<media.MediaPage>(request.Done), fn(&fields json.Members) void capture($base, $title, $answer, offset) {
+            answer.Call(.Ok(peerTubeVideos(base, &fields, title, offset)))
+        })
+    }
+
+    fn resolve(self, request media.PlayRequest) void {
+        const node = media.ParseNode(request.Item.Id) else {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Unknown item"))))
+            return
+        }
+        if node.Kind != "video" {
+            request.Done.Call(.Err(media.NewProblem(.NotFound, tr("Unknown item"))))
+            return
+        }
+        const instance = decoded(node.LinkId)
+        const agent = hostAgent(self.host())
+        const known = request.Item.ExternalUrl != ""
+        const outside = if known { text.Copy(request.Item.ExternalUrl) } else { instance + "/w/" + node.Id }
+        const answer = request.Done.Clone()
+        const url = instance + "/api/v1/videos/" + gio.UriEscapeString(node.Id, "", false)
+        self.fetch(url, request.Stop, failing<media.Playback>(request.Done), fn(&video json.Members) void capture($agent, $outside, $answer) {
+            const stream = bestStream(&video)
+            if stream == "" {
+                answer.Call(.Ok(media.ExternalPlayback(outside)))
+                return
+            }
+            var playback = media.StreamPlayback(stream)
+            playback.MimeType = if text.EndsWith(stream, ".m3u8") { "application/vnd.apple.mpegurl" } else { "video/mp4" }
+            if agent != "" { playback.SetHeader("User-Agent", agent) }
+            answer.Call(.Ok($playback))
+        })
+    }
+}
+
+fn notPeerTube() String { tr("This is not a PeerTube address") }
+
+fn firstOf(list texts.List) String { if list.Len() > 0 { text.Copy(list.At(0)) } else { "" } }
+
+fn hostName(address String) String {
+    const parts = gio.ParseUri(address) else { return text.Copy(address) }
+    const name = orEmpty(parts.Host)
+    if name != "" { name } else { text.Copy(address) }
+}
+
+/// Tells whether a member is a text with something in it, and leaves it there.
+fn hasText(&fields json.Members, key String) bool {
+    const value = media.WebText(&fields, key, "")
+    if value == "" return false
+    fields.SetText(key, value)
+    true
+}
+
+fn peerTubeProblem(url String, reply media.WebReply) media.MediaProblem {
+    const name = hostName(url)
+    if reply.Status == 404 return media.NewProblem(.NotFound, i18n.Fill1(tr("%s has no such video"), name))
+    if reply.Status == 429 return media.NewProblem(.RateLimited, i18n.Fill1(tr("%s asks to wait before the next request"), name))
+    const status = format.I32(reply.Status)
+    if reply.Status >= 500 return media.NewProblem(.Network, i18n.Fill2(tr("%s is not answering (HTTP %u)"), name, status))
+    var detail = ""
+    match parseMembers(reply.Body) {
+        Some(found): {
+            var fields = found
+            detail = media.WebText(&fields, "detail", "")
+            if detail == "" { detail = media.WebText(&fields, "error", "") }
+        }
+        None: {}
+    }
+    if detail != "" return media.NewProblem(.Protocol, name + ": " + detail)
+    media.NewProblem(.Protocol, i18n.Fill2(tr("%s answered HTTP %u"), name, status))
+}
+
+fn peerTubeTitle(kind String, channel String) String {
+    if kind == "trending" return tr("Trending")
+    if kind == "recent" return tr("Recently Added")
+    if kind == "local" return tr("Local Videos")
+    if kind == "channel" return text.Copy(channel)
+    ""
+}
+
+fn addPeerTubeSections(&page media.MediaPage, instance String, prefix bool) void {
+    const name = hostName(instance)
+    const sections = ["trending", "recent", "local"]
+    var at u64 = 0
+    while at < 3 {
+        const title = peerTubeTitle(sections[at], "")
+        const label = if prefix { name + ", " + title } else { title }
+        var item = media.NewMediaItem(PeerTubeId(), media.NodeOf(escapedName(instance), sections[at], ""), .Folder, label)
+        item.Attribution = text.Copy(name)
+        page.Add($item)
+        at += 1
+    }
+}
+
+fn peerTubeRoot(instances texts.List) media.MediaPage {
+    var page = media.NewMediaPage("PeerTube")
+    if instances.Len() == 1 {
+        addPeerTubeSections(&page, instances.At(0), false)
+    } else {
+        var at = 0
+        while at < instances.Len() {
+            const instance = instances.At(at)
+            at += 1
+            var item = media.NewMediaItem(PeerTubeId(), media.NodeOf(escapedName(instance), "instance", ""), .Folder, hostName(instance))
+            item.Attribution = hostName(instance)
+            page.Add($item)
+        }
+    }
+    page.Total = page.Items.Len()
+    page
+}
+
+fn absoluteAddress(instance String, path String) String {
+    if path == "" return ""
+    if text.StartsWith(path, "http://") || text.StartsWith(path, "https://") return text.Copy(path)
+    if text.StartsWith(path, "/") return instance + path
+    instance + "/" + path
+}
+
+fn peerTubeVideo(instance String, &video json.Members) media.MediaItem {
+    var account = media.WebObject(&video, "account")
+    var channel = media.WebObject(&video, "channel")
+    const home = media.WebText(&account, "host", "")
+    const url = media.WebText(&video, "url", "")
+    var origin = text.Copy(instance)
+    if url != "" {
+        origin = originOf(url)
+    } else {
+        if home != "" && home != hostName(instance) { origin = "https://" + home }
+    }
+    const id = media.WebText(&video, "uuid", "")
+    var item = media.NewMediaItem(PeerTubeId(), media.NodeOf(escapedName(origin), "video", id), .Video, media.WebText(&video, "name", ""))
+    item.Subtitle = media.WebText(&channel, "displayName", "")
+    if item.Subtitle == "" { item.Subtitle = media.WebText(&account, "displayName", "") }
+    item.Artist = text.Copy(item.Subtitle)
+    item.DurationMs = media.WebNumber(&video, "duration", 0) * 1000
+    item.ImageUrl = media.WebText(&video, "thumbnailUrl", "")
+    if item.ImageUrl == "" { item.ImageUrl = absoluteAddress(instance, media.WebText(&video, "thumbnailPath", "")) }
+    item.ExternalUrl = if url != "" { url } else { origin + "/w/" + id }
+    item.ExternalLabel = i18n.Fill1(tr("Open on %s"), hostName(origin))
+    item.Attribution = hostName(origin)
+    const published = media.WebText(&video, "publishedAt", "")
+    if text.ByteLen(published) >= 4 { item.Year = smallCount(texts.Slice(published, 0, 4), 0) }
+    if media.WebFlag(&video, "isLive", false) { item.SetExtra("live", "true") }
+    const name = media.WebText(&channel, "name", "")
+    const place = media.WebText(&channel, "host", "")
+    if name != "" { item.SetExtra("channel", if place != "" { name + "@" + place } else { name }) }
+    item
+}
+
+fn peerTubeVideos(instance String, &fields json.Members, title String, offset i32) media.MediaPage {
+    var page = media.NewMediaPage(title)
+    page.Total = smallNumber(&fields, "total", 0)
+    const count = eachObject(&fields, "data", fn(&video json.Members) void capture(&page, instance) { page.Add(peerTubeVideo(instance, &video)) })
+    page.NextToken = media.NextPageToken(offset, count, page.Total)
+    page
+}
+
+struct streamChoice {
+    address String
+    lines i64
+}
+
+fn considerFiles(&choice streamChoice, &holder json.Members) void {
+    discard eachObject(&holder, "files", fn(&file json.Members) void capture(&choice) {
+        if !media.WebFlag(&file, "hasVideo", true) || !media.WebFlag(&file, "hasAudio", true) return
+        var resolution = media.WebObject(&file, "resolution")
+        const lines = media.WebNumber(&resolution, "id", 0)
+        const address = media.WebText(&file, "fileUrl", "")
+        if address != "" && lines <= 1080 && lines > choice.lines {
+            choice.address = text.Copy(address)
+            choice.lines = lines
+        }
+    })
+}
+
+/// Finds the best stream up to 1080 lines, or the list of streams when no file will do.
+fn bestStream(&video json.Members) String {
+    var choice = streamChoice { address = "" lines = -1 }
+    var listed = ""
+    considerFiles(&choice, &video)
+    discard eachObject(&video, "streamingPlaylists", fn(&playlist json.Members) void capture(&choice, &listed) {
+        if listed == "" { listed = media.WebText(&playlist, "playlistUrl", "") }
+        considerFiles(&choice, &playlist)
+    })
+    const address = text.Copy(choice.address)
+    if address != "" { address } else { listed }
+}
+
+/// The instance and the video an address names.
+struct PeerTubeAddress {
+    Instance String
+    VideoId String
+}
+
+/// Reads the address of a PeerTube video.
+fn ParsePeerTubeAddress(address String) Option<PeerTubeAddress> {
+    const parts = gio.ParseUri(texts.Trim(address)) else { return .None }
+    if parts.Scheme != "https" && parts.Scheme != "http" return .None
+    if text.StartsWith(parts.Path, "/w/p/") return .None
+    const prefixes = ["/w/", "/videos/watch/", "/videos/embed/"]
+    var id = ""
+    var at u64 = 0
+    while at < 3 && id == "" {
+        if text.StartsWith(parts.Path, prefixes[at]) { id = texts.Slice(parts.Path, text.ByteLen(prefixes[at]), text.ByteLen(parts.Path)) }
+        at += 1
+    }
+    const first = texts.Cut(id, "/")
+    if !matches("^[A-Za-z0-9-]{8,40}$", first.Before) return .None
+    .Some(PeerTubeAddress { Instance = originOf(texts.Trim(address)) VideoId = text.Copy(first.Before) })
+}
+
+fn matches(pattern String, value String) bool {
+    const rule = gio.CompileRegex(pattern) else { return false }
+    rule.IsMatch(value)
+}
+
+fn NewPeerTubeSource() PeerTubeSource {
+    const source = PeerTubeSource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = PeerTubeId() Title = "PeerTube" IconName = "network-workgroup-symbolic" Kinds = media.KindVideo()
+            Features = media.FeatureBrowse() | media.FeatureSearch() | media.FeaturePlay() | media.FeatureUrls() AccountCapability = ""
+        })
+        state = cells.NewCell<peerTubeState>(peerTubeState { host = .None })
+    }
+    const starting = source.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) {
+        starting.state.Edit(fn(&state peerTubeState) void capture(host) { state.host = .Some(host.Clone()) })
+    })
+    const stopping = source.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.state.Edit(fn(&state peerTubeState) void { state.host = .None }) })
+    const browsing = source.Clone()
+    source.Source.SetBrowse(fn(request media.PageRequest) void capture($browsing) { browsing.browse(request) })
+    const searching = source.Clone()
+    source.Source.SetSearch(fn(request media.PageRequest) void capture($searching) { searching.search(request) })
+    const resolving = source.Clone()
+    source.Source.SetResolve(fn(request media.PlayRequest) void capture($resolving) { resolving.resolve(request) })
+    source
+}

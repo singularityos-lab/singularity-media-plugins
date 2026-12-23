@@ -1,0 +1,119 @@
+package singularity.mediaplugins
+
+import reals
+import sinty.cells as cells
+import sinty.json as json
+import sinty.mediasources as media
+import std.text
+import texts
+
+fn TestEmbedId() String { "test-embed" }
+
+struct testEmbedState { host Option<media.MediaHost> }
+
+/// A made up service with a clock as its player, to check embedded playback.
+struct TestEmbedSource {
+    Source media.MediaSource
+    state cells.Cell<testEmbedState>
+
+    fn Clone(self) TestEmbedSource { TestEmbedSource { Source = self.Source.Clone() state = self.state.Clone() } }
+
+    fn host(self) Option<media.MediaHost> {
+        cells.Read<testEmbedState, Option<media.MediaHost>>(self.state, fn(state testEmbedState) Option<media.MediaHost> {
+            cells.Kept<media.MediaHost>(state.host)
+        })
+    }
+
+    fn streamAddress(self) Option<String> {
+        const host = self.host() else { return .None }
+        host.GetValue(TestEmbedId(), "stream-uri")
+    }
+
+    fn page(self) media.MediaPage {
+        var page = media.NewMediaPage("Test Player")
+        page.Add(testEmbedItem("embed", "Embedded Clock", "Local web player", 8000))
+        page.Add(testEmbedItem("external", "Opens Outside", "Not embeddable", 60000))
+        if self.streamAddress().IsSome() { page.Add(testEmbedItem("stream", "Direct Stream", "Played by GStreamer", 30000)) }
+        page.Total = page.Items.Len()
+        page
+    }
+
+    fn search(self, query String) media.MediaPage {
+        var found = media.NewMediaPage(query)
+        const wanted = texts.Lower(query)
+        self.page().Items.Each(fn(at i32, item media.MediaItem) void capture(&found, wanted) {
+            discard at
+            if text.Contains(texts.Lower(item.Title), wanted) { found.Add(item.Clone()) }
+        })
+        found
+    }
+
+    fn resolve(self, item media.MediaItem) media.Playback {
+        if item.Id == "external" return media.ExternalPlayback(item.ExternalUrl)
+        if item.Id == "stream" {
+            const address = self.streamAddress() else { "" }
+            return media.StreamPlayback(address)
+        }
+        media.EmbeddedPlayback(NewWebPlayer(self.host(), "https://player.invalid/", 480, 270, fn(played media.MediaItem, start i64) String {
+            discard played
+            const page = texts.Replace(testEmbedPage(), "@BRIDGE@", BridgeScript())
+            texts.Replace(page, "@START@", json.DoubleText(reals.Of(start) / 1000.0))
+        }))
+    }
+}
+
+fn testEmbedItem(id String, title String, subtitle String, durationMs i64) media.MediaItem {
+    var item = media.NewMediaItem(TestEmbedId(), id, .Video, title)
+    item.Subtitle = text.Copy(subtitle)
+    item.DurationMs = durationMs
+    item.ExternalUrl = "https://example.invalid/" + id
+    item.Attribution = "Test"
+    item
+}
+
+fn NewTestEmbedSource() TestEmbedSource {
+    const source = TestEmbedSource {
+        Source = media.NewMediaSource(media.SourceInfo {
+            Id = TestEmbedId() Title = "Test Player" IconName = "applications-engineering-symbolic" Kinds = media.KindVideo()
+            Features = media.FeatureBrowse() | media.FeatureSearch() | media.FeatureEmbed() | media.FeaturePlay() AccountCapability = ""
+        })
+        state = cells.NewCell<testEmbedState>(testEmbedState { host = .None })
+    }
+    const starting = source.Clone()
+    source.Source.SetStart(fn(host media.MediaHost) void capture($starting) {
+        starting.state.Edit(fn(&state testEmbedState) void capture(host) { state.host = .Some(host.Clone()) })
+    })
+    const stopping = source.Clone()
+    source.Source.SetStop(fn() void capture($stopping) { stopping.state.Edit(fn(&state testEmbedState) void { state.host = .None }) })
+    const browsing = source.Clone()
+    source.Source.SetBrowse(fn(request media.PageRequest) void capture($browsing) { request.Done.Call(.Ok(browsing.page())) })
+    const searching = source.Clone()
+    source.Source.SetSearch(fn(request media.PageRequest) void capture($searching) { request.Done.Call(.Ok(searching.search(request.Query))) })
+    const resolving = source.Clone()
+    source.Source.SetResolve(fn(request media.PlayRequest) void capture($resolving) { request.Done.Call(.Ok(resolving.resolve(request.Item))) })
+    source
+}
+
+fn testEmbedPage() String {
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>\n" +
+        "html,body{margin:0;height:100%;background:#101418;color:#e8eef3;font:600 48px sans-serif;display:flex;align-items:center;justify-content:center;flex-direction:column}\n" +
+        "#t{font-variant-numeric:tabular-nums}#s{font-size:20px;opacity:.7;margin-top:12px}</style></head>\n" +
+        "<body><div id=\"t\">0.0</div><div id=\"s\">Fake web player</div><script>@BRIDGE@\n" +
+        "var pos = @START@, dur = 8, playing = false, vol = 1, last = 0;\n" +
+        "function show() { document.getElementById(\"t\").textContent = pos.toFixed(1) + \" / \" + dur.toFixed(1); document.getElementById(\"s\").textContent = playing ? \"Playing\" : \"Paused\"; }\n" +
+        "function post(e) { videosPost({event: e, position: pos, duration: dur, volume: vol}); }\n" +
+        "window.videosBridge = {\n" +
+        "  play: function () { if (pos >= dur) pos = 0; playing = true; last = Date.now(); post(\"playing\"); show(); },\n" +
+        "  pause: function () { playing = false; post(\"paused\"); show(); },\n" +
+        "  seek: function (s) { pos = Math.max(0, Math.min(dur, s)); post(\"tick\"); show(); },\n" +
+        "  volume: function (v) { vol = v; post(\"tick\"); }\n" +
+        "};\n" +
+        "setInterval(function () {\n" +
+        "  if (!playing) return;\n" +
+        "  var now = Date.now(); pos += (now - last) / 1000; last = now;\n" +
+        "  if (pos >= dur) { pos = dur; playing = false; show(); post(\"ended\"); return; }\n" +
+        "  show(); post(\"tick\");\n" +
+        "}, 250);\n" +
+        "post(\"ready\"); window.videosBridge.play();\n" +
+        "</script></body></html>"
+}

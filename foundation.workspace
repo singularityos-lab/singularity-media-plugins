@@ -1,0 +1,16 @@
+format foundation.workspace/v1
+member singularity.mediaplugins sources library
+member singularity.media_jellyfin jellyfin library
+member singularity.media_subsonic subsonic library
+member singularity.media_listenbrainz listenbrainz library
+member singularity.media_lrclib lrclib library
+member singularity.media_musicbrainz musicbrainz library
+member singularity.media_spotify spotify library
+member singularity.media_nextcloud nextcloud library
+member singularity.media_dlna dlna library
+member singularity.media_librespot librespot library
+member singularity.videos_youtube videos/youtube library
+member singularity.videos_peertube videos/peertube library
+member singularity.videos_nextcloud videos/nextcloud library
+member singularity.videos_test_embed videos/tests library
+member videos-live-probe videos/probe

@@ -24,6 +24,8 @@ struct accountBase implements col.Cloner<accountBase> {
         self.state.Edit(fn(&state baseState) void capture(links) { state.links = .Some(col.CloneVec(links)) })
     }
 
+    fn hasLinks(self) bool { cells.Read<baseState, bool>(self.state, fn(state baseState) bool { state.links.IsSome() }) }
+
     fn host(self) Option<media.MediaHost> {
         cells.Read<baseState, Option<media.MediaHost>>(self.state, fn(state baseState) Option<media.MediaHost> {
             cells.Kept<media.MediaHost>(state.host)

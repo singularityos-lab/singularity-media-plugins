@@ -9,9 +9,11 @@ Media source plugins for the [Singularity Desktop Environment](https://github.co
 ## Requirements
 
 - [Meson](https://mesonbuild.com/) ≥ 1.0
-- [Vala](https://vala.dev/) compiler
-- libgee-0.8, json-glib-1.0, libsoup-3.0, libpeas-2, libxml-2.0, GTK4
-- [libsingularity](https://github.com/singularityos-lab/libsingularity)
+- Foundation SDK
+- cargo, to build the Spotify player
+
+The Vala version stays in `legacy/`; build it with `-Dlegacy_vala=true`, which needs the Vala compiler, GTK4, libgee-0.8,
+json-glib-1.0, libsoup-3.0, libpeas-2, libxml-2.0 and [libsingularity](https://github.com/singularityos-lab/libsingularity).
 
 ## Build & Install
 
