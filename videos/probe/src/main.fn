@@ -144,9 +144,9 @@ fn probeYouTube(host media.MediaHost, what String, words String, key String) voi
 fn main(args [String]) i32 {
     var words = texts.NewList()
     for word in args { words.Append(text.Copy(word)) }
-    const what = if words.Len() > 1 { words.At(1) } else { "" }
-    const asked = if words.Len() > 2 { words.At(2) } else { "" }
-    const key = if words.Len() > 3 { words.At(3) } else { "" }
+    const what = if words.Len() > 0 { words.At(0) } else { "" }
+    const asked = if words.Len() > 1 { words.At(1) } else { "" }
+    const key = if words.Len() > 2 { words.At(2) } else { "" }
     sit.Init()
     const host = media.NewAppMediaHost("dev.sinty.videos-live-probe", media.KindVideo(), "Singularity-Videos-Probe/1")
     if what == "peertube-search" || what == "peertube-browse" || what == "peertube-url" { probePeerTube(host, what, asked) }
