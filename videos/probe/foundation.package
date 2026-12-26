@@ -7,6 +7,6 @@ target linux
 source src
 dependency singularity.mediaplugins 0.1.0 path ../../sources
 dependency sinty.collections ^0.1.2 registry foundation
-dependency sinty.mediasources 0.1.0 path ../../../libsinty-own/repo/mediasources
-dependency sit 1.0.0 path ../../../libsinty-own/sit/foundation/sit
-dependency sit.gio 1.0.0 path ../../../libsinty-own/sit/foundation/gio
+dependency sinty.mediasources ^0.1.0 registry foundation
+dependency sit ^1.0.3 registry foundation
+dependency sit.gio ^1.0.3 registry foundation

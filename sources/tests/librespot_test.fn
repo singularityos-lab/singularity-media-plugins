@@ -81,6 +81,7 @@ test "the spotify player starts, writes its sound and starts again when it falls
     expect(text.Contains(process.LastError(), "Another Spotify player"))
     process.HandleLine("[ERROR librespot_core] Bad credentials")
     expect(!process.SignedIn() && !process.HasCredentials() && process.LastError() != "")
+    closeDisplay()
 }
 
 test "the spotify player gives up when it keeps falling" {
@@ -94,4 +95,5 @@ test "the spotify player gives up when it keeps falling" {
     expect(process.Starts() == LibrespotMaxRestarts() + 1)
     expect(text.StartsWith(process.LastError(), "librespot keeps stopping"))
     process.Stop()
+    closeDisplay()
 }

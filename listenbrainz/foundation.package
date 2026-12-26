@@ -8,4 +8,4 @@ native_name media-listenbrainz
 target linux
 source src
 dependency singularity.mediaplugins 0.1.0 path ../sources
-dependency sinty.mediasources 0.1.0 path ../../libsinty-own/repo/mediasources
+dependency sinty.mediasources ^0.1.0 registry foundation

@@ -69,7 +69,7 @@ fn jellyfinReply(request mockRequest) mockReply {
         if request.Header("x-emby-token") != "tok1" return emptyReply(401)
         return jsonReply("{\"Items\":[{\"Id\":\"lib-music\",\"Name\":\"Music\",\"CollectionType\":\"music\"},{\"Id\":\"lib-movies\",\"Name\":\"Movies\",\"CollectionType\":\"movies\"}],\"TotalRecordCount\":2}")
     }
-    if request.Path == "/Users/u1/Items" return jellyfinItems(request)
+    if request.Path == "/Users/u1/Items" return mockJellyfinItems(request)
     if starts(request.Path, "/Sessions/") {
         expect(holds(request.Body, "\"ItemId\":\"t1\""))
         return emptyReply(204)
@@ -80,7 +80,7 @@ fn jellyfinReply(request mockRequest) mockReply {
     emptyReply(404)
 }
 
-fn jellyfinItems(request mockRequest) mockReply {
+fn mockJellyfinItems(request mockRequest) mockReply {
     if request.Asked("searchTerm") != "" {
         return jsonReply("{\"Items\":[{\"Id\":\"t2\",\"Name\":\"Lantern Walk\",\"Type\":\"Audio\",\"Artists\":[\"Northfield Quartet\"],\"Album\":\"Glass Harbor\",\"RunTimeTicks\":270000000}],\"TotalRecordCount\":1}")
     }

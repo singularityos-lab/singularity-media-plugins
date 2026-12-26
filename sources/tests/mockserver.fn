@@ -22,13 +22,11 @@ struct mockRequest {
     Folder String
 
     fn Asked(self, name String) String {
-        const value = col.Get<String>(self.Query, name) else { return "" }
-        value
+        fieldOf(self.Query, name, "")
     }
 
     fn Header(self, name String) String {
-        const value = col.Get<String>(self.Headers, name) else { return "" }
-        value
+        fieldOf(self.Headers, name, "")
     }
 
     /// A value the test left for the server.
@@ -37,6 +35,12 @@ struct mockRequest {
     fn Keep(self, name String, value String) void { writeText(gio.BuildFilename(self.Folder, "flag-" + name), value) }
 
     fn Bearer(self, token String) bool { self.Header("authorization") == "Bearer " + token }
+}
+
+fn fieldOf(fields col.Map<String>, name String, missing String) String {
+    var found = text.Copy(missing)
+    discard fields.Visit(name, fn(value String) void capture(&found) { found = text.Copy(value) })
+    found
 }
 
 struct mockReply {
@@ -125,7 +129,14 @@ struct mockServer {
     fn Stop(self) void {
         const request = media.NewWebCall("GET", self.Base + "/stop-the-server", "")
         discard media.SendWeb(request, never())
+        closeDisplay()
     }
+}
+
+/// Ends the readers of the display, or the test would wait for them.
+fn closeDisplay() void {
+    const display = sit.DisplayGetDefault() else { return }
+    display.Close()
 }
 
 fn never() concurrent.Cancellation { concurrent.NewCancellationSource().Token() }
@@ -135,10 +146,10 @@ fn appendLine(path String, line String) void {
     writeText(path, before + texts.Replace(texts.Replace(line, "\r", " "), "\n", " ") + "\n")
 }
 
-fn startMock(name String, reply fn(mockRequest) mockReply) mockServer {
+fn startMock(name String, $reply fn(mockRequest) mockReply) mockServer {
     const folder = newFolder(name)
     const place = text.Copy(folder)
-    const started = sinty.RunInThread(fn() void capture($place, reply) { serveMock(place, reply) }, fn() void {})
+    const started = sinty.RunInThread(fn() void capture($place, $reply) { serveMock(place, reply) }, fn() void {})
     expect(started)
     var port = ""
     while port == "" {
@@ -210,7 +221,7 @@ fn answerMock($connection own net.TcpConnection, folder String, base String, rep
         const pair = texts.Cut(line, ":")
         headers.Set(texts.Lower(pair.Before), texts.Trim(pair.After))
     }
-    const wanted = col.Get<String>(headers, "content-length") else { "0" }
+    const wanted = fieldOf(headers, "content-length", "0")
     const size = sinty.TryParseInt64(wanted) else { 0 }
     var body = ""
     if size > 0 {
@@ -233,7 +244,7 @@ fn answerMock($connection own net.TcpConnection, folder String, base String, rep
     const answer = if ending { emptyReply(200) } else { reply(request) }
     if !ending {
         appendLine(gio.BuildFilename(folder, "log"), request.Method + " " + request.Path + (if query != "" { "?" + query } else { "" }))
-        appendLine(gio.BuildFilename(folder, "bodies"), if request.Body != "" { request.Body } else { "-" })
+        appendLine(gio.BuildFilename(folder, "bodies"), if request.Body != "" { text.Copy(request.Body) } else { "-" })
     }
     var written = "HTTP/1.1 " + format.I32(answer.Status) + " Mock\r\nContent-Type: " + answer.Type + "\r\nConnection: close\r\n"
     if answer.RetryAfter >= 0 { written += "Retry-After: " + format.I32(answer.RetryAfter) + "\r\n" }
@@ -282,13 +293,17 @@ fn waitAnswer() void {
     while !answer.With(fn(kept gathered) bool { kept.done }) { discard sit.Iterate(true) }
 }
 
+fn copyOfProblem(kept Option<media.MediaProblem>) Option<media.MediaProblem> {
+    match kept {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
 /// The kind of the last refusal, or an empty text when there was an answer.
 fn refusal() String {
     const problem = answer.With(fn(kept gathered) Option<media.MediaProblem> {
-        match kept.problem {
-            Some(found): .Some(found.Clone())
-            None: .None
-        }
+        copyOfProblem(kept.problem)
     }) else { return "" }
     match problem.Kind {
         NotFound: "missing"
@@ -306,10 +321,8 @@ fn refusal() String {
 
 fn refusalText() String {
     answer.With(fn(kept gathered) String {
-        match kept.problem {
-            Some(found): text.Copy(found.Message)
-            None: ""
-        }
+        const found = copyOfProblem(kept.problem) else { return "" }
+        text.Copy(found.Message)
     })
 }
 
@@ -491,10 +504,6 @@ fn fixture(name String, base String) String {
         "https://spectra-prod.us-east-1.linodeobjects.com", "https://spectra.video", "https://framatube.org", "https://tube.tchncs.de",
         "https://peertube.opencloud.lu", "https://i.ytimg.com"
     ]
-    var at u64 = 0
-    while at < 6 {
-        content = texts.Replace(content, hosts[at], base)
-        at += 1
-    }
+    for host in hosts { content = texts.Replace(content, host, base) }
     content
 }

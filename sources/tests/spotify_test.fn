@@ -167,10 +167,13 @@ fn controlSpotify(
     clearAnswer()
     source.Connect(link).Refresh(fn() void { answer.Edit(fn(&kept gathered) void { kept.done = true }) })
     waitAnswer()
-    const state = player.State()
-    const device = state.Device else { panic("no device") }
-    const current = state.Current else { panic("nothing plays") }
-    expect(state.PositionMs == 12000 && device.Name == "Phone" && current.Title == "Low Tide")
+    const media.RemoteState { State as playing Current as item PositionMs as position DurationMs as length Volume as volume Device as chosen } = player.State()
+    discard playing
+    discard length
+    discard volume
+    const device = chosen else { panic("no device") }
+    const current = item else { panic("nothing plays") }
+    expect(position == 12000 && device.Name == "Phone" && current.Title == "Low Tide")
     discard commanded(player, .Transfer(media.RemoteTransfer { DeviceId = "dev1" Play = true }))
     expect(holds(server.Flag("last-play"), "\"device_ids\":[\"dev1\"]"))
     expect(stateChanges.With(fn(count i32) i32 { count + 0 }) >= 3)

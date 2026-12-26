@@ -50,7 +50,7 @@ test "listenbrainz takes listens and keeps the ones it could not send" {
 fn lyricsReply(request mockRequest) mockReply {
     if request.Path == "/api/get" {
         if request.Asked("track_name") == "Low Tide" && request.Asked("duration") == "200" {
-            return jsonReply("{\"id\":1,\"trackName\":\"Low Tide\",\"artistName\":\"Northfield Quartet\",\"duration\":200,\"instrumental\":false,\"plainLyrics\":\"One\\\\nTwo\",\"syncedLyrics\":\"[00:01.00] One\\\\n[00:05.50] Two\"}")
+            return jsonReply("{\"id\":1,\"trackName\":\"Low Tide\",\"artistName\":\"Northfield Quartet\",\"duration\":200,\"instrumental\":false,\"plainLyrics\":\"One\\nTwo\",\"syncedLyrics\":\"[00:01.00] One\\n[00:05.50] Two\"}")
         }
         return jsonStatus(404, "{\"code\":404,\"name\":\"TrackNotFound\"}")
     }
