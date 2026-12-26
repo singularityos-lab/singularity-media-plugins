@@ -1,7 +1,7 @@
 format foundation.lock/v1
 root singularity.mediaplugins 0.1.0
 target linux
-foreign c singularity-media-native 0.1.0 path native abi c/v1 sha256:009847f5af4804e54d2ec00576cf66c0667a6c4a0c47ff56eea6a2be63cb4eab
+foreign c singularity-media-native 0.1.0 path native abi c/v1 sha256:bbb8ca5a818c4f85653ec1bb5fa560bba1b500c12ffb60c9db23ac65ef8b3475
 package dbus 0.1.9 sha256:ab9190361ba02d85cb9f6132c4ba5dc8e65f4e13666bcb559106448ae807e119 registry foundation
 package dirwatch 0.1.1 sha256:328f2788933a3fd132e2ba1f668ab70f4ef3bf394652afbbde0ec46b57148b87 registry foundation
 package download 0.1.5 sha256:cbe158093005ad2f8c86e1e79f60b0252a39a3e54785763603fe708bb00589f0 registry foundation

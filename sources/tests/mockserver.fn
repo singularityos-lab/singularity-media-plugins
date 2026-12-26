@@ -129,14 +129,8 @@ struct mockServer {
     fn Stop(self) void {
         const request = media.NewWebCall("GET", self.Base + "/stop-the-server", "")
         discard media.SendWeb(request, never())
-        closeDisplay()
+        sit.CloseLoop()
     }
-}
-
-/// Ends the readers of the display, or the test would wait for them.
-fn closeDisplay() void {
-    const display = sit.DisplayGetDefault() else { return }
-    display.Close()
 }
 
 fn never() concurrent.Cancellation { concurrent.NewCancellationSource().Token() }

@@ -23,26 +23,28 @@ fn fakeLibrespot(folder String) String {
     path
 }
 
-/// Reads what the player writes in its pipe, twice, and keeps it in a file.
+/// Reads what two players write in the pipe and keeps it in a file. The words of one can come in pieces, or together with
+/// those of the next.
 fn readPipe(pipe String, kept String) void {
-    var turn = 0
-    while turn < 2 {
+    while true {
+        const before = readText(kept) else { "" }
+        if text.ByteLen(before) >= text.ByteLen(twoSounds()) return
         while !gio.FileTest(pipe, gio.FileTestExists()) { gio.Usleep(10000) }
         const content = readText(pipe) else { continue }
-        const before = readText(kept) else { "" }
-        writeText(kept, before + content + "|")
-        turn += 1
+        writeText(kept, before + content)
     }
 }
+
+fn twoSounds() String { "PCMDATAPCMDATA" }
 
 @threadlocal
 var shownAddress String = ""
 
 fn pumpUntil(limit i64, ready fn() bool) void {
     const end = gio.GetMonotonicTime() + limit
-    while !ready() && gio.GetMonotonicTime() < end {
-        if !sit.Iterate(false) { gio.Usleep(1000) }
-    }
+    const tick = sit.AddTimeout(0, 20, fn() bool { true })
+    while !ready() && gio.GetMonotonicTime() < end { discard sit.Iterate(true) }
+    discard sit.RemoveSource(tick)
 }
 
 test "the spotify player starts, writes its sound and starts again when it falls" {
@@ -66,12 +68,12 @@ test "the spotify player starts, writes its sound and starts again when it falls
     expect(process.Starts() == 2)
     pumpUntil(3000000, fn() bool capture(process, kept) {
         const sound = readText(kept) else { return false }
-        sound == "PCMDATA|PCMDATA|" && process.SignedIn() && process.Running() && shownAddress.With(fn(shown String) bool { shown != "" })
+        sound == twoSounds() && process.SignedIn() && process.Running() && shownAddress.With(fn(shown String) bool { shown != "" })
     })
     expect(shownAddress.With(fn(shown String) bool { text.StartsWith(shown, "https://accounts.spotify.com/authorize") }))
     expect(process.SignedIn() && process.Running())
     const sound = readText(kept) else { "" }
-    expect(sound == "PCMDATA|PCMDATA|")
+    expect(sound == twoSounds())
     expect(gio.FileTest(pipe, gio.FileTestExists()) && !gio.FileTest(pipe, gio.FileTestIsRegular()))
     process.Stop()
     expect(!process.Running())
@@ -81,7 +83,7 @@ test "the spotify player starts, writes its sound and starts again when it falls
     expect(text.Contains(process.LastError(), "Another Spotify player"))
     process.HandleLine("[ERROR librespot_core] Bad credentials")
     expect(!process.SignedIn() && !process.HasCredentials() && process.LastError() != "")
-    closeDisplay()
+    sit.CloseLoop()
 }
 
 test "the spotify player gives up when it keeps falling" {
@@ -95,5 +97,5 @@ test "the spotify player gives up when it keeps falling" {
     expect(process.Starts() == LibrespotMaxRestarts() + 1)
     expect(text.StartsWith(process.LastError(), "librespot keeps stopping"))
     process.Stop()
-    closeDisplay()
+    sit.CloseLoop()
 }

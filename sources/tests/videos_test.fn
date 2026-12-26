@@ -2,6 +2,7 @@ package singularity.mediaplugins
 
 import sinty.mediasources as media
 import sinty.webview as webview
+import sit
 import sit.gio as gio
 import std.text
 import texts
@@ -320,4 +321,5 @@ test "the made up player shows, searches and opens its videos" {
     expect(browse(source.Source, "", "").Items.Len() == 3)
     expect(searching(source.Source, "OUTSIDE", "").Items.Len() == 1)
     expect(isExternal(playing(source.Source, itemAt(root, 1))) && isEmbed(playing(source.Source, itemAt(root, 0))))
+    sit.CloseLoop()
 }
