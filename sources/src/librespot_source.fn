@@ -353,7 +353,7 @@ fn librespotStatus(player LibrespotProcess) String {
     }
     const problem = player.LastError()
     if problem != "" return problem
-    if !player.Running() return tr("The Singularity Music player is stopped.")
+    if !player.Running() return tr("The Music player is stopped.")
     if !player.SignedIn() && !player.HasCredentials() return tr("Sign in to Spotify to play in Music.")
     tr("Spotify plays in Music through librespot, an unofficial player that uses your Premium account.")
 }
