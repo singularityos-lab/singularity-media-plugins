@@ -64,7 +64,7 @@ struct WebPlayer {
         settings.SetFlag("media-playback-requires-user-gesture", false)
         settings.SetFlag("enable-developer-extras", false)
         discard settings.SetFeature("MediaSession", false)
-        if self.host.IsSome() { settings.SetUserAgent("Singularity", "1.0") }
+        if self.host.IsSome() { settings.SetUserAgent("Sinty", "1.0") }
         const sizes = cells.Read<webState, [2]i32>(self.state, fn(state webState) [2]i32 { [state.minWidth, state.minHeight] })
         const widget = surface.AsWidget()
         widget.SetHexpand(true)

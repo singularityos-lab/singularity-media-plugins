@@ -524,7 +524,7 @@ fn jellyfinDevice(link media.AccountLink) String {
 }
 
 fn jellyfinHeader(link media.AccountLink, token String) String {
-    const header = "MediaBrowser Client=\"Singularity\", Device=\"Singularity\", DeviceId=\"" + jellyfinDevice(link) + "\", Version=\"1.0\""
+    const header = "MediaBrowser Client=\"Sinty\", Device=\"Sinty\", DeviceId=\"" + jellyfinDevice(link) + "\", Version=\"1.0\""
     if token == "" { header } else { header + ", Token=\"" + token + "\"" }
 }
 

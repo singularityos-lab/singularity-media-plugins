@@ -128,7 +128,7 @@ struct MusicBrainzSource implements col.Cloner<MusicBrainzSource> {
         query.Set("limit", "3")
         const address = cells.Read<brainzState, String>(self.state, fn(state brainzState) String { text.Copy(state.address) })
         const given = hostAgent(self.host())
-        const agent = if given != "" { given } else { "Singularity-Music/0.1 ( https://github.com/singularityos-lab )" }
+        const agent = if given != "" { given } else { "Sinty-Music/0.1 ( https://github.com/singularityos-lab )" }
         const source = self.Clone()
         const song = item.Clone()
         const path = text.Copy(cached)

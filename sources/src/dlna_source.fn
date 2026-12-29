@@ -274,7 +274,7 @@ fn searchNetwork(seconds i64) String {
     const opened = net.OpenDatagram("0.0.0.0", 0, true) else { return "" }
     var socket Option<own net.UdpSocket> = .Some($opened)
     const question = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: " + format.I64(seconds) + "\r\nST: " +
-        contentDirectory() + "\r\nUSER-AGENT: Linux/1 UPnP/1.1 Singularity/0.1\r\n\r\n"
+        contentDirectory() + "\r\nUSER-AGENT: Linux/1 UPnP/1.1 Sinty/0.1\r\n\r\n"
     const speaker = replace socket with .None else { return "" }
     const asking = spawn net.SendDatagram($speaker, "239.255.255.250", 1900, bytes.FromText(question))
     const asked = $asking.wait()
