@@ -17,7 +17,7 @@ fn fakeLibrespot(folder String) String {
         "echo \"[INFO  librespot_core::session] Authenticated as 'alice' !\"\n" +
         "printf 'PCMDATA' > \"$DEV\"\n" +
         "if [ \"$N\" -eq 1 ]; then echo \"[ERROR librespot] connection lost\"; exit 1; fi\n" +
-        "sleep 30\n" +
+        "exec sleep 30\n" +
         "", "@DIR@", folder))
     expect(gio.Chmod(path, 493) == 0)
     path
@@ -83,6 +83,8 @@ test "the spotify player starts, writes its sound and starts again when it falls
     expect(text.Contains(process.LastError(), "Another Spotify player"))
     process.HandleLine("[ERROR librespot_core] Bad credentials")
     expect(!process.SignedIn() && !process.HasCredentials() && process.LastError() != "")
+    pumpUntil(500000, fn() bool { false })
+    shownAddress.Edit(fn(&shown String) void { shown = "" })
     sit.CloseLoop()
 }
 

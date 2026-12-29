@@ -294,6 +294,11 @@ struct LibrespotProcess implements cells.Handle<LibrespotProcess> {
             replace state.restartTimer with 0
         })
         if timer != 0 { discard sit.RemoveSource(timer) }
+        const asking = cells.Change<playerState, u32>(self.state, fn(&state playerState) u32 {
+            state.pendingUrl = ""
+            replace state.pendingTimer with 0
+        })
+        if asking != 0 { discard sit.RemoveSource(asking) }
         const running = cells.Change<playerState, Option<sinty.CommandProcess>>(self.state, fn(&state playerState) Option<sinty.CommandProcess> {
             state.running = false
             state.signedIn = false
