@@ -67,8 +67,8 @@ struct ListenBrainzSource implements col.Cloner<ListenBrainzSource> {
             Some(recording): { addText(&writer, "recording_mbid", recording) }
             None: {}
         }
-        addText(&writer, "media_player", "Singularity Music")
-        addText(&writer, "submission_client", "Singularity Music")
+        addText(&writer, "media_player", "Sinty Music")
+        addText(&writer, "submission_client", "Sinty Music")
         addText(&writer, "submission_client_version", self.ClientVersion)
         if text.StartsWith(item.ExternalUrl, "http") { addText(&writer, "origin_url", item.ExternalUrl) }
         writer.EndObject()

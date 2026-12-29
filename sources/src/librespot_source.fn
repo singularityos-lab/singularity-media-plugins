@@ -321,7 +321,7 @@ fn findLibrespot() String {
 fn NewLibrespotProcess() LibrespotProcess {
     LibrespotProcess {
         state = cells.NewCell<playerState>(playerState {
-            binary = "" deviceName = "Singularity Music" cacheFolder = "" pcmPath = "" restartDelay = 2000 running = false signedIn = false
+            binary = "" deviceName = "Sinty Music" cacheFolder = "" pcmPath = "" restartDelay = 2000 running = false signedIn = false
             lastError = "" starts = 0 process = .None turn = 0 wanted = false restarts = cells.NewList<i64>(copyMoment, sameMoment)
             restartTimer = 0 pendingUrl = "" pendingTimer = 0 shownUrl = ""
         })
@@ -363,7 +363,7 @@ fn openLibrespot(player LibrespotProcess) void {
     const named = gio.GetenvValue("SINGULARITY_LIBRESPOT_NAME") else { "" }
     player.Configure(
         player.Binary(),
-        if named != "" { named } else { "Singularity Music" },
+        if named != "" { named } else { "Sinty Music" },
         gio.BuildFilename(gio.XdgUserCacheDir(), "singularity-music/librespot"),
         gio.BuildFilename(gio.XdgUserRuntimeDir(), "singularity-music/librespot.pcm")
     )
@@ -372,7 +372,7 @@ fn openLibrespot(player LibrespotProcess) void {
 
 fn NewLibrespotSource() LibrespotSource {
     const player = NewLibrespotProcess()
-    player.Configure(findLibrespot(), "Singularity Music", "", "")
+    player.Configure(findLibrespot(), "Sinty Music", "", "")
     const read = player.Clone()
     const running = player.Clone()
     const receiver = media.NewLocalReceiver(
