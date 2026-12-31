@@ -1,0 +1,359 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-media-plugins\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%d album"
+msgid_plural "%d albums"
+msgstr[0] "%d álbum"
+msgstr[1] "%d álbumes"
+
+#, c-format
+msgid "%d item"
+msgid_plural "%d items"
+msgstr[0] "%d elemento"
+msgstr[1] "%d elementos"
+
+#, c-format
+msgid "%d song"
+msgid_plural "%d songs"
+msgstr[0] "%d canción"
+msgstr[1] "%d canciones"
+
+#, c-format
+msgid "%d video"
+msgid_plural "%d videos"
+msgstr[0] "%d vídeo"
+msgstr[1] "%d vídeos"
+
+#, c-format
+msgid "%s answered HTTP %u"
+msgstr "%s ha respondido HTTP %u"
+
+#, c-format
+msgid "%s asks to wait before the next request"
+msgstr "%s pide esperar antes de la próxima solicitud"
+
+#, c-format
+msgid "%s has no such video"
+msgstr "%s no tiene ese vídeo"
+
+#, c-format
+msgid "%s is not answering (HTTP %u)"
+msgstr "%s no responde (HTTP %u)"
+
+#, c-format
+msgid "%s sent an unexpected answer"
+msgstr "%s envió una respuesta inesperada"
+
+msgid "Add your Google account in Online Accounts and switch on Videos, or enter a personal YouTube API key in Settings."
+msgstr "Añade tu cuenta de Google en Cuentas en línea y activa Vídeos, o introduce una clave de API personal de YouTube en Configuración."
+
+msgid "Add your Jellyfin server in Online Accounts."
+msgstr "Añade tu servidor Jellyfin en Cuentas en línea."
+
+msgid "Add your Navidrome or Subsonic server in Online Accounts."
+msgstr "Añade tu servidor Navidrome o Subsonic en Cuentas en línea."
+
+msgid "Add your Nextcloud in Online Accounts and switch on Files or Videos."
+msgstr "Añade tu Nextcloud en Cuentas en línea y activa Archivos o Vídeos."
+
+msgid "Add your Nextcloud in Online Accounts and switch on Music."
+msgstr "Añade tu Nextcloud en Cuentas en línea y activa Música."
+
+msgid "Album"
+msgstr "Álbum"
+
+msgid "Albums"
+msgstr "Álbumes"
+
+msgid "Another Spotify player is already signing in on this computer. Close it and try again."
+msgstr "Otro reproductor de Spotify ya está iniciando sesión en este equipo. Ciérralo y vuelve a intentarlo."
+
+msgid "Artists"
+msgstr "Artistas"
+
+#, c-format
+msgid "Can't create the audio pipe %s"
+msgstr "No se puede crear la tubería de audio %s"
+
+msgid "Controlling playback needs Spotify Premium"
+msgstr "Para controlar la reproducción hace falta Spotify Premium"
+
+msgid "Daily YouTube quota used up. Resets at midnight Pacific Time."
+msgstr "Se ha agotado la cuota diaria de YouTube. Se restablece a medianoche, hora del Pacífico."
+
+msgid "Favorites"
+msgstr "Favoritos"
+
+msgid "Google did not allow YouTube for this account. Switch on Videos for it in Online Accounts and sign in again."
+msgstr "Google no ha permitido YouTube para esta cuenta. Activa Vídeos para ella en Cuentas en línea y vuelve a iniciar sesión."
+
+msgid "Google refused the sign-in. Sign in again in Online Accounts."
+msgstr "Google ha rechazado el inicio de sesión. Vuelve a iniciar sesión en Cuentas en línea."
+
+#, c-format
+msgid "HTTP %u"
+msgstr "HTTP %u"
+
+msgid "Install librespot to play Spotify in Music: your distribution's librespot package, or cargo install librespot."
+msgstr "Instala librespot para reproducir Spotify en Música: el paquete librespot de tu distribución o cargo install librespot."
+
+msgid "Invalid YouTube API key. Check it in the Videos settings."
+msgstr "Clave de API de YouTube no válida. Compruébala en la configuración de Vídeos."
+
+msgid "Items"
+msgstr "Elementos"
+
+msgid "Jellyfin did not return a session"
+msgstr "Jellyfin no ha devuelto una sesión"
+
+msgid "Jellyfin refused the user name or password. Enter it again in Online Accounts."
+msgstr "Jellyfin ha rechazado el nombre de usuario o la contraseña. Vuelve a introducirlos en Cuentas en línea."
+
+msgid "Library"
+msgstr "Biblioteca"
+
+msgid "Liked Songs"
+msgstr "Canciones que te gustan"
+
+msgid "Liked Videos"
+msgstr "Vídeos que te gustan"
+
+msgid "Local Videos"
+msgstr "Vídeos locales"
+
+msgid "Media Servers"
+msgstr "Servidores multimedia"
+
+msgid "Media server not on the network"
+msgstr "El servidor multimedia no está en la red"
+
+msgid "Nextcloud refused the sign-in. Sign in again in Online Accounts."
+msgstr "Nextcloud ha rechazado el inicio de sesión. Vuelve a iniciar sesión en Cuentas en línea."
+
+msgid "No media servers found on this network."
+msgstr "No se ha encontrado ningún servidor multimedia en esta red."
+
+msgid "Not a Subsonic server"
+msgstr "No es un servidor Subsonic"
+
+msgid "Not found"
+msgstr "No encontrado"
+
+msgid "Nothing is queued on your Spotify devices."
+msgstr "No hay nada en la cola de tus dispositivos de Spotify."
+
+msgid "Nothing to show here"
+msgstr "Nada que mostrar aquí"
+
+msgid "Online Accounts"
+msgstr "Cuentas en línea"
+
+msgid "Open Spotify"
+msgstr "Abrir Spotify"
+
+msgid "Open Spotify on one of your devices first"
+msgstr "Abre antes Spotify en uno de tus dispositivos"
+
+msgid "Open in Jellyfin"
+msgstr "Abrir en Jellyfin"
+
+#, c-format
+msgid "Open on %s"
+msgstr "Abrir en %s"
+
+msgid "Open on YouTube"
+msgstr "Abrir en YouTube"
+
+msgid "Opening a YouTube playlist needs a Google account or an API key."
+msgstr "Para abrir una lista de reproducción de YouTube hace falta una cuenta de Google o una clave de API."
+
+msgid "PeerTube sent an unexpected answer"
+msgstr "PeerTube ha enviado una respuesta inesperada"
+
+msgid "Playing in Music needs Spotify Premium."
+msgstr "Para reproducir en Música hace falta Spotify Premium."
+
+msgid "Playlist"
+msgstr "Lista de reproducción"
+
+msgid "Playlists"
+msgstr "Listas de reproducción"
+
+msgid "Queue"
+msgstr "Cola"
+
+msgid "Recently Added"
+msgstr "Añadidos recientemente"
+
+msgid "Results"
+msgstr "Resultados"
+
+#, c-format
+msgid "Results for “%s”"
+msgstr "Resultados de «%s»"
+
+msgid "Search YouTube, or add a Google account for subscriptions and playlists."
+msgstr "Busca en YouTube o añade una cuenta de Google para ver suscripciones y listas de reproducción."
+
+#, c-format
+msgid "Sign in to Google again in Online Accounts to use YouTube (%s)"
+msgstr "Vuelve a iniciar sesión en Google en Cuentas en línea para usar YouTube (%s)"
+
+msgid "Sign in to Spotify again in Online Accounts"
+msgstr "Vuelve a iniciar sesión en Spotify en Cuentas en línea"
+
+msgid "Sign in to Spotify in Online Accounts with your own developer client ID."
+msgstr "Inicia sesión en Spotify en Cuentas en línea con tu propio client ID de desarrollador."
+
+msgid "Sign in to Spotify to play in Music."
+msgstr "Inicia sesión en Spotify para reproducir en Música."
+
+msgid "Songs"
+msgstr "Canciones"
+
+#, c-format
+msgid "Spotify asks to wait %d seconds before the next request"
+msgstr "Spotify pide esperar %d segundos antes de la próxima solicitud"
+
+msgid "Spotify did not accept the sign-in. Sign in again."
+msgstr "Spotify no ha aceptado el inicio de sesión. Vuelve a iniciar sesión."
+
+msgid "Spotify in Music"
+msgstr "Spotify en Música"
+
+msgid "Spotify plays in Music through librespot, an unofficial player that uses your Premium account."
+msgstr "Spotify se reproduce en Música mediante librespot, un reproductor no oficial que usa tu cuenta Premium."
+
+msgid "Spotify refused the request. Your developer app may not include this account."
+msgstr "Spotify ha rechazado la solicitud. Puede que tu aplicación de desarrollador no incluya esta cuenta."
+
+msgid "Subscriptions"
+msgstr "Suscripciones"
+
+msgid "The Music player is stopped."
+msgstr "El reproductor de Música está detenido."
+
+msgid "The YouTube API key is restricted and cannot be used by this computer. Allow the YouTube Data API v3 for it, without website restrictions."
+msgstr "La clave de API de YouTube tiene restricciones y este equipo no puede usarla. Permítele la YouTube Data API v3, sin restricciones de sitios web."
+
+msgid "The YouTube Data API v3 is not enabled in the Google project of this key."
+msgstr "La YouTube Data API v3 no está activada en el proyecto de Google de esta clave."
+
+msgid "The YouTube Data API v3 is not enabled in the Google project of this sign-in."
+msgstr "La YouTube Data API v3 no está activada en el proyecto de Google de este inicio de sesión."
+
+msgid "The librespot program is not installed"
+msgstr "El programa librespot no está instalado"
+
+msgid "The owner does not allow this video to play outside YouTube."
+msgstr "El propietario no permite reproducir este vídeo fuera de YouTube."
+
+msgid "The player stopped unexpectedly"
+msgstr "El reproductor se ha detenido de forma inesperada"
+
+msgid "The server offers no stream for this item"
+msgstr "El servidor no ofrece ninguna transmisión de este elemento"
+
+msgid "The server refused the user name or password. Enter it again in Online Accounts."
+msgstr "El servidor ha rechazado el nombre de usuario o la contraseña. Vuelve a introducirlos en Cuentas en línea."
+
+msgid "The server reported an error"
+msgstr "El servidor ha notificado un error"
+
+#, c-format
+msgid "There is no %s folder in your Nextcloud"
+msgstr "No hay ninguna carpeta %s en tu Nextcloud"
+
+msgid "This Google account has no YouTube channel yet."
+msgstr "Esta cuenta de Google todavía no tiene un canal de YouTube."
+
+msgid "This Google sign-in cannot be used for YouTube"
+msgstr "Este inicio de sesión de Google no se puede usar para YouTube"
+
+msgid "This YouTube video is private or was removed."
+msgstr "Este vídeo de YouTube es privado o se ha eliminado."
+
+msgid "This channel has no public videos"
+msgstr "Este canal no tiene vídeos públicos"
+
+msgid "This channel is not available"
+msgstr "Este canal no está disponible"
+
+msgid "This is not a PeerTube address"
+msgstr "Esta no es una dirección de PeerTube"
+
+msgid "This is not a YouTube address"
+msgstr "Esta no es una dirección de YouTube"
+
+msgid "This server cannot search"
+msgstr "Este servidor no permite buscar"
+
+msgid "This sign-in method is not supported for music"
+msgstr "Este método de inicio de sesión no es compatible con la música"
+
+msgid "This sign-in method is not supported for videos"
+msgstr "Este método de inicio de sesión no es compatible con los vídeos"
+
+msgid "This video address is not valid."
+msgstr "Esta dirección de vídeo no es válida."
+
+msgid "This video cannot be played here."
+msgstr "Este vídeo no se puede reproducir aquí."
+
+msgid "This video was removed or made private."
+msgstr "Este vídeo se ha eliminado o es privado."
+
+msgid "Trending"
+msgstr "Tendencias"
+
+msgid "Unknown item"
+msgstr "Elemento desconocido"
+
+msgid "YouTube Video"
+msgstr "Vídeo de YouTube"
+
+#, c-format
+msgid "YouTube could not find it: %s"
+msgstr "YouTube no lo ha encontrado: %s"
+
+#, c-format
+msgid "YouTube does not allow this list: %s"
+msgstr "YouTube no permite esta lista: %s"
+
+#, c-format
+msgid "YouTube is not answering: %s"
+msgstr "YouTube no responde: %s"
+
+msgid "YouTube needs a Google account or an API key."
+msgstr "YouTube necesita una cuenta de Google o una clave de API."
+
+#, c-format
+msgid "YouTube refused the request: %s"
+msgstr "YouTube ha rechazado la solicitud: %s"
+
+msgid "YouTube refused to start the player in this app."
+msgstr "YouTube no ha permitido iniciar el reproductor en esta aplicación."
+
+msgid "YouTube sent an unexpected answer"
+msgstr "YouTube ha enviado una respuesta inesperada"
+
+msgid "Your Playlists"
+msgstr "Tus listas de reproducción"
+
+#, c-format
+msgid "librespot keeps stopping: %s"
+msgstr "librespot se detiene una y otra vez: %s"
+
+#, c-format
+msgid "librespot stopped (exit code %d)"
+msgstr "librespot se ha detenido (código de salida %d)"
+
+msgid "no reason given"
+msgstr "sin motivo indicado"

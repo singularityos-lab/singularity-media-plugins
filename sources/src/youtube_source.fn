@@ -813,8 +813,12 @@ fn YouTubeProblem(error YouTubeError, account bool) media.MediaProblem {
         return media.NewProblem(.NotConfigured, tr("The YouTube API key is restricted and cannot be used by this computer. Allow the YouTube Data API v3 for it, without website restrictions."))
     }
     if error.hasOne("SERVICE_DISABLED accessNotConfigured") {
-        const means = if account { tr("sign-in") } else { tr("key") }
-        return media.NewProblem(.NotConfigured, i18n.Fill1(tr("The YouTube Data API v3 is not enabled in the Google project of this %s."), means))
+        if account {
+            return media.NewProblem(.NotConfigured,
+                tr("The YouTube Data API v3 is not enabled in the Google project of this sign-in."))
+        }
+        return media.NewProblem(.NotConfigured,
+            tr("The YouTube Data API v3 is not enabled in the Google project of this key."))
     }
     if error.hasOne("ACCESS_TOKEN_SCOPE_INSUFFICIENT insufficientPermissions") {
         return media.NewProblem(.NeedsAccount, tr("Google did not allow YouTube for this account. Switch on Videos for it in Online Accounts and sign in again."))

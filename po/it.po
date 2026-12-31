@@ -1,0 +1,359 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-media-plugins\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%d album"
+msgid_plural "%d albums"
+msgstr[0] "%d album"
+msgstr[1] "%d album"
+
+#, c-format
+msgid "%d item"
+msgid_plural "%d items"
+msgstr[0] "%d elemento"
+msgstr[1] "%d elementi"
+
+#, c-format
+msgid "%d song"
+msgid_plural "%d songs"
+msgstr[0] "%d brano"
+msgstr[1] "%d brani"
+
+#, c-format
+msgid "%d video"
+msgid_plural "%d videos"
+msgstr[0] "%d video"
+msgstr[1] "%d video"
+
+#, c-format
+msgid "%s answered HTTP %u"
+msgstr "%s ha risposto HTTP %u"
+
+#, c-format
+msgid "%s asks to wait before the next request"
+msgstr "%s chiede di aspettare prima della prossima richiesta"
+
+#, c-format
+msgid "%s has no such video"
+msgstr "%s non ha questo video"
+
+#, c-format
+msgid "%s is not answering (HTTP %u)"
+msgstr "%s non risponde (HTTP %u)"
+
+#, c-format
+msgid "%s sent an unexpected answer"
+msgstr "%s ha inviato una risposta inattesa"
+
+msgid "Add your Google account in Online Accounts and switch on Videos, or enter a personal YouTube API key in Settings."
+msgstr "Aggiungi il tuo account Google in Account online e attiva Video, oppure inserisci una chiave API personale di YouTube nelle Impostazioni."
+
+msgid "Add your Jellyfin server in Online Accounts."
+msgstr "Aggiungi il tuo server Jellyfin in Account online."
+
+msgid "Add your Navidrome or Subsonic server in Online Accounts."
+msgstr "Aggiungi il tuo server Navidrome o Subsonic in Account online."
+
+msgid "Add your Nextcloud in Online Accounts and switch on Files or Videos."
+msgstr "Aggiungi il tuo Nextcloud in Account online e attiva File o Video."
+
+msgid "Add your Nextcloud in Online Accounts and switch on Music."
+msgstr "Aggiungi il tuo Nextcloud in Account online e attiva Musica."
+
+msgid "Album"
+msgstr "Album"
+
+msgid "Albums"
+msgstr "Album"
+
+msgid "Another Spotify player is already signing in on this computer. Close it and try again."
+msgstr "Un altro lettore Spotify sta già accedendo su questo computer. Chiudilo e riprova."
+
+msgid "Artists"
+msgstr "Artisti"
+
+#, c-format
+msgid "Can't create the audio pipe %s"
+msgstr "Impossibile creare la pipe audio %s"
+
+msgid "Controlling playback needs Spotify Premium"
+msgstr "Per controllare la riproduzione serve Spotify Premium"
+
+msgid "Daily YouTube quota used up. Resets at midnight Pacific Time."
+msgstr "La quota giornaliera di YouTube è esaurita. Si azzera a mezzanotte, ora del Pacifico."
+
+msgid "Favorites"
+msgstr "Preferiti"
+
+msgid "Google did not allow YouTube for this account. Switch on Videos for it in Online Accounts and sign in again."
+msgstr "Google non ha permesso YouTube per questo account. Attiva Video per l’account in Account online e accedi di nuovo."
+
+msgid "Google refused the sign-in. Sign in again in Online Accounts."
+msgstr "Google ha rifiutato l’accesso. Accedi di nuovo in Account online."
+
+#, c-format
+msgid "HTTP %u"
+msgstr "HTTP %u"
+
+msgid "Install librespot to play Spotify in Music: your distribution's librespot package, or cargo install librespot."
+msgstr "Installa librespot per ascoltare Spotify in Musica: il pacchetto librespot della tua distribuzione, oppure cargo install librespot."
+
+msgid "Invalid YouTube API key. Check it in the Videos settings."
+msgstr "Chiave API di YouTube non valida. Controllala nelle impostazioni di Video."
+
+msgid "Items"
+msgstr "Elementi"
+
+msgid "Jellyfin did not return a session"
+msgstr "Jellyfin non ha aperto una sessione"
+
+msgid "Jellyfin refused the user name or password. Enter it again in Online Accounts."
+msgstr "Jellyfin ha rifiutato il nome utente o la password. Inseriscili di nuovo in Account online."
+
+msgid "Library"
+msgstr "Libreria"
+
+msgid "Liked Songs"
+msgstr "Brani preferiti"
+
+msgid "Liked Videos"
+msgstr "Video piaciuti"
+
+msgid "Local Videos"
+msgstr "Video locali"
+
+msgid "Media Servers"
+msgstr "Server multimediali"
+
+msgid "Media server not on the network"
+msgstr "Il server multimediale non è in rete"
+
+msgid "Nextcloud refused the sign-in. Sign in again in Online Accounts."
+msgstr "Nextcloud ha rifiutato l’accesso. Accedi di nuovo in Account online."
+
+msgid "No media servers found on this network."
+msgstr "Nessun server multimediale trovato in questa rete."
+
+msgid "Not a Subsonic server"
+msgstr "Non è un server Subsonic"
+
+msgid "Not found"
+msgstr "Non trovato"
+
+msgid "Nothing is queued on your Spotify devices."
+msgstr "Non c’è niente in coda sui tuoi dispositivi Spotify."
+
+msgid "Nothing to show here"
+msgstr "Niente da mostrare qui"
+
+msgid "Online Accounts"
+msgstr "Account online"
+
+msgid "Open Spotify"
+msgstr "Apri Spotify"
+
+msgid "Open Spotify on one of your devices first"
+msgstr "Apri prima Spotify su uno dei tuoi dispositivi"
+
+msgid "Open in Jellyfin"
+msgstr "Apri in Jellyfin"
+
+#, c-format
+msgid "Open on %s"
+msgstr "Apri su %s"
+
+msgid "Open on YouTube"
+msgstr "Apri su YouTube"
+
+msgid "Opening a YouTube playlist needs a Google account or an API key."
+msgstr "Per aprire una playlist di YouTube serve un account Google o una chiave API."
+
+msgid "PeerTube sent an unexpected answer"
+msgstr "PeerTube ha dato una risposta inattesa"
+
+msgid "Playing in Music needs Spotify Premium."
+msgstr "Per ascoltare in Musica serve Spotify Premium."
+
+msgid "Playlist"
+msgstr "Playlist"
+
+msgid "Playlists"
+msgstr "Playlist"
+
+msgid "Queue"
+msgstr "Coda"
+
+msgid "Recently Added"
+msgstr "Aggiunti di recente"
+
+msgid "Results"
+msgstr "Risultati"
+
+#, c-format
+msgid "Results for “%s”"
+msgstr "Risultati per “%s”"
+
+msgid "Search YouTube, or add a Google account for subscriptions and playlists."
+msgstr "Cerca su YouTube, oppure aggiungi un account Google per iscrizioni e playlist."
+
+#, c-format
+msgid "Sign in to Google again in Online Accounts to use YouTube (%s)"
+msgstr "Accedi di nuovo a Google in Account online per usare YouTube (%s)"
+
+msgid "Sign in to Spotify again in Online Accounts"
+msgstr "Accedi di nuovo a Spotify in Account online"
+
+msgid "Sign in to Spotify in Online Accounts with your own developer client ID."
+msgstr "Accedi a Spotify in Account online con il tuo client ID da sviluppatore."
+
+msgid "Sign in to Spotify to play in Music."
+msgstr "Accedi a Spotify per ascoltarlo in Musica."
+
+msgid "Songs"
+msgstr "Brani"
+
+#, c-format
+msgid "Spotify asks to wait %d seconds before the next request"
+msgstr "Spotify chiede di aspettare %d secondi prima della prossima richiesta"
+
+msgid "Spotify did not accept the sign-in. Sign in again."
+msgstr "Spotify non ha accettato l’accesso. Accedi di nuovo."
+
+msgid "Spotify in Music"
+msgstr "Spotify in Musica"
+
+msgid "Spotify plays in Music through librespot, an unofficial player that uses your Premium account."
+msgstr "Spotify suona in Musica tramite librespot, un lettore non ufficiale che usa il tuo account Premium."
+
+msgid "Spotify refused the request. Your developer app may not include this account."
+msgstr "Spotify ha rifiutato la richiesta. La tua app per sviluppatori potrebbe non includere questo account."
+
+msgid "Subscriptions"
+msgstr "Iscrizioni"
+
+msgid "The Music player is stopped."
+msgstr "Il lettore di Musica è fermo."
+
+msgid "The YouTube API key is restricted and cannot be used by this computer. Allow the YouTube Data API v3 for it, without website restrictions."
+msgstr "La chiave API di YouTube ha delle restrizioni e non può essere usata da questo computer. Permettile la YouTube Data API v3, senza restrizioni per siti web."
+
+msgid "The YouTube Data API v3 is not enabled in the Google project of this key."
+msgstr "La YouTube Data API v3 non è attiva nel progetto Google di questa chiave."
+
+msgid "The YouTube Data API v3 is not enabled in the Google project of this sign-in."
+msgstr "La YouTube Data API v3 non è attiva nel progetto Google di questo accesso."
+
+msgid "The librespot program is not installed"
+msgstr "Il programma librespot non è installato"
+
+msgid "The owner does not allow this video to play outside YouTube."
+msgstr "Il proprietario non permette di riprodurre questo video fuori da YouTube."
+
+msgid "The player stopped unexpectedly"
+msgstr "Il lettore si è fermato all’improvviso"
+
+msgid "The server offers no stream for this item"
+msgstr "Il server non offre un flusso per questo elemento"
+
+msgid "The server refused the user name or password. Enter it again in Online Accounts."
+msgstr "Il server ha rifiutato il nome utente o la password. Inseriscili di nuovo in Account online."
+
+msgid "The server reported an error"
+msgstr "Il server ha segnalato un errore"
+
+#, c-format
+msgid "There is no %s folder in your Nextcloud"
+msgstr "Nel tuo Nextcloud non c’è una cartella %s"
+
+msgid "This Google account has no YouTube channel yet."
+msgstr "Questo account Google non ha ancora un canale YouTube."
+
+msgid "This Google sign-in cannot be used for YouTube"
+msgstr "Questo accesso Google non può essere usato per YouTube"
+
+msgid "This YouTube video is private or was removed."
+msgstr "Questo video di YouTube è privato o è stato rimosso."
+
+msgid "This channel has no public videos"
+msgstr "Questo canale non ha video pubblici"
+
+msgid "This channel is not available"
+msgstr "Questo canale non è disponibile"
+
+msgid "This is not a PeerTube address"
+msgstr "Questo non è un indirizzo PeerTube"
+
+msgid "This is not a YouTube address"
+msgstr "Questo non è un indirizzo YouTube"
+
+msgid "This server cannot search"
+msgstr "Questo server non permette la ricerca"
+
+msgid "This sign-in method is not supported for music"
+msgstr "Questo metodo di accesso non è supportato per la musica"
+
+msgid "This sign-in method is not supported for videos"
+msgstr "Questo metodo di accesso non è supportato per i video"
+
+msgid "This video address is not valid."
+msgstr "Questo indirizzo del video non è valido."
+
+msgid "This video cannot be played here."
+msgstr "Questo video non può essere riprodotto qui."
+
+msgid "This video was removed or made private."
+msgstr "Questo video è stato rimosso o reso privato."
+
+msgid "Trending"
+msgstr "Di tendenza"
+
+msgid "Unknown item"
+msgstr "Elemento sconosciuto"
+
+msgid "YouTube Video"
+msgstr "Video di YouTube"
+
+#, c-format
+msgid "YouTube could not find it: %s"
+msgstr "YouTube non l’ha trovato: %s"
+
+#, c-format
+msgid "YouTube does not allow this list: %s"
+msgstr "YouTube non permette questa lista: %s"
+
+#, c-format
+msgid "YouTube is not answering: %s"
+msgstr "YouTube non risponde: %s"
+
+msgid "YouTube needs a Google account or an API key."
+msgstr "YouTube richiede un account Google o una chiave API."
+
+#, c-format
+msgid "YouTube refused the request: %s"
+msgstr "YouTube ha rifiutato la richiesta: %s"
+
+msgid "YouTube refused to start the player in this app."
+msgstr "YouTube ha rifiutato di avviare il lettore in questa app."
+
+msgid "YouTube sent an unexpected answer"
+msgstr "YouTube ha dato una risposta inattesa"
+
+msgid "Your Playlists"
+msgstr "Le tue playlist"
+
+#, c-format
+msgid "librespot keeps stopping: %s"
+msgstr "librespot continua a fermarsi: %s"
+
+#, c-format
+msgid "librespot stopped (exit code %d)"
+msgstr "librespot si è fermato (codice di uscita %d)"
+
+msgid "no reason given"
+msgstr "nessun motivo indicato"
